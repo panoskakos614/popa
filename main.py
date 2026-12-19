@@ -19,17 +19,18 @@
    выключены, вход свободный. В разделе заработка сначала открываются
    свои задания в порядке добавления, затем задания Flyer. Успешная проверка ведёт
    к следующей карточке. Пропущенные задания вернутся при новом входе в раздел.
-   В /privacy можно отключить Flyer. Ранее выбранный отказ сохраняется.
+   В «Профиль → Настройки» можно отключить Flyer. Ранее выбранный отказ сохраняется.
    Первоначальная цена Flyer — 1.00 балла, её можно менять в «Экономика · Flyer».
 6. Название аккаунта и @ник настраиваются в BotFather. Реферальные ссылки
    формируются по реальному нику бота. Старые ссылки этого бота продолжают работать.
 7. В /admin → Чеки создай ссылку на раздачу, укажи сумму на человека и лимит.
    Участник получает баллы после проверки подписок, один раз на каждый чек.
    Чек можно закрыть досрочно. Уже полученные баллы остаются у участников.
-8. В /admin → Рассылка пришли текст или одно фото с подписью. Для кнопок
-   введи по одной строке в формате «Название | https://t.me/канал».
-   Проверь предпросмотр и подтверди отправку. В том же разделе доступны ход
-   рассылки и остановка. Пользователь может отключить рассылки через /privacy.
+8. В /admin → Рассылка пришли текст или одно фото с подписью. Выбери разделы
+   кнопками или пришли по одной строке на кнопку, например «Заработать | Задания»,
+   «Позвать друга | Рефералы» и «Наш канал | https://t.me/канал».
+   Проверь предпросмотр и подтверди отправку всем зарегистрированным участникам.
+   В том же разделе доступны ход рассылки и остановка.
 
 Баллы ⭐ ведутся внутри PopaGifts. В /admin → Рефералы меняются награда и число
 заданий. По умолчанию за друга начисляется 12 ⭐ после 5 проверенных заданий.
@@ -41,7 +42,7 @@
 в /admin → Выводы. Отказ возвращает резерв. Реальных переводов код не выполняет.
 
 Команды пользователей — /start, /tasks, /invite, /profile, /withdraw, /top,
-/help, /privacy и /id. Администратору доступны /admin, /stats и /cancel.
+/help и /id. Администратору доступны /admin, /stats и /cancel.
 База SQLite хранится на Volume, локально — в data. Не публикуй файл базы.
 Периоды рейтингов — календарный день и неделя с понедельника по Киеву.
 Если в системе отсутствует база часовых поясов, используется UTC.
@@ -126,7 +127,7 @@ def setup_commands(api):
     try:
         current = api("getMyCommands", scope=scope) or api("getMyCommands")
         commands = [{"command": "start", "description": "Открыть главное меню"}]
-        commands += [item for item in current if item["command"] != "start"]
+        commands += [item for item in current if item["command"] not in ("start", "privacy")]
         api("setMyCommands", scope=scope, commands=commands[:100])
         api("setChatMenuButton", menu_button={"type": "commands"})
     except ApiError as exc:
@@ -1015,13 +1016,9 @@ def mail_status(job):
 
 
 class MailQueue:
-    AUDIENCE = """SELECT uid FROM people WHERE banned=0
-        AND NOT EXISTS (SELECT 1 FROM mail_optouts WHERE uid=people.uid)"""
-
     def __init__(self, db):
         self.db = db
         db.executescript("""
-            CREATE TABLE IF NOT EXISTS mail_optouts(uid INTEGER PRIMARY KEY);
             CREATE TABLE IF NOT EXISTS mail_jobs(
                 id INTEGER PRIMARY KEY AUTOINCREMENT, actor INTEGER NOT NULL,
                 status TEXT NOT NULL, content TEXT, total INTEGER NOT NULL,
@@ -1034,23 +1031,13 @@ class MailQueue:
             CREATE INDEX IF NOT EXISTS mail_sending ON mail_queue(uid) WHERE in_flight=1;
         """)
 
-    def subscribed(self, uid):
-        return not self.db.execute("SELECT 1 FROM mail_optouts WHERE uid=?", (uid,)).fetchone()
-
-    def subscription(self, uid, enabled):
-        with self.db:
-            if enabled:
-                self.db.execute("DELETE FROM mail_optouts WHERE uid=?", (uid,))
-            else:
-                self.db.execute("INSERT OR IGNORE INTO mail_optouts VALUES(?)", (uid,))
-
     def latest(self):
         cur = self.db.cursor()
         cur.row_factory = sqlite3.Row
         return cur.execute("SELECT * FROM mail_jobs ORDER BY id DESC LIMIT 1").fetchone()
 
     def audience(self):
-        return self.db.execute("SELECT COUNT(*) FROM (" + self.AUDIENCE + ")").fetchone()[0]
+        return self.db.execute("SELECT COUNT(*) FROM users").fetchone()[0]
 
     def enqueue(self, actor, post):
         with self.db:
@@ -1058,7 +1045,7 @@ class MailQueue:
             last = self.latest()
             if last and last["status"] in ("running", "stopping"):
                 raise ValueError("Уже идёт рассылка. Дождись её окончания.")
-            total = self.db.execute("INSERT INTO mail_queue(uid) " + self.AUDIENCE).rowcount
+            total = self.db.execute("INSERT INTO mail_queue(uid) SELECT id FROM users").rowcount
             if not total:
                 raise ValueError("Пока нет получателей.")
             self.db.execute(
@@ -1098,7 +1085,7 @@ class MailQueue:
                 report = self.latest()
             else:
                 uid, retries = target
-                if not self.db.execute(self.AUDIENCE + " AND uid=?", (uid,)).fetchone():
+                if not self.db.execute("SELECT 1 FROM users WHERE id=?", (uid,)).fetchone():
                     self.db.execute("DELETE FROM mail_queue WHERE uid=?", (uid,))
                     self.db.execute("UPDATE mail_jobs SET skipped=skipped+1 WHERE id=?", (key,))
                     return 0.01
@@ -1213,7 +1200,8 @@ class Menu:
                 f"👥 Друзей приглашено — {w['invited']}\n"
                 f"🏆 Заработано — {stars(w['earned'])} ⭐\n"
                 f"💰 Баланс — <b>{amount} ⭐</b>\n"
-                f"ID — <code>{uid}</code>\nЗаданий выполнено — {w['done']}"
+                f"ID — <code>{uid}</code>\nЗаданий выполнено — {w['done']}",
+                [[button("⚙️ Настройки", "prefs")]] + BACK,
             )
         elif action == "info":
             overview = e.overview()
@@ -1247,11 +1235,10 @@ class Menu:
                 "<b>Почему баланс уменьшился, а выплаты нет?</b>\n"
                 "При подтверждении заявки сумма резервируется. Её статус виден в разделе «Вывод». "
                 "Администратор выполняет заявки вручную. При отказе звёзды вернутся на баланс.\n\n"
-                "⭐ — внутренние баллы PopaGifts. Настройки приватности доступны по команде /privacy."
+                "⭐ — внутренние баллы PopaGifts.",
+                [[button("⚙️ Настройки", "prefs")]] + BACK,
             )
-        elif action in ("privacy", "hide", "unhide", "flyeroff", "flyeron", "mailoff", "mailon"):
-            if action in ("mailoff", "mailon"):
-                self.bot.mail.subscription(uid, action == "mailon")
+        elif action in ("prefs", "hide", "unhide", "flyeroff", "flyeron"):
             if action in ("hide", "unhide"):
                 e.flag(uid, "hidden", action == "hide")
             if action in ("flyeroff", "flyeron"):
@@ -1275,10 +1262,6 @@ class Menu:
                         )
                     ]
                 )
-            if self.bot.mail.subscribed(uid):
-                rows.append([button("Отключить рассылки", "mailoff")])
-            else:
-                rows.append([button("Включить рассылки", "mailon")])
             notice = ""
             if self.bot.tgrass_active:
                 notice = (
@@ -1286,7 +1269,7 @@ class Menu:
                     "код языка и статус Telegram Premium."
                 )
             send(
-                "<b>Приватность</b>\n\nДля учёта заданий, рефералов и заявок бот сохраняет Telegram ID, "
+                "⚙️ <b>Настройки</b>\n\nДля учёта заданий, рефералов и заявок бот сохраняет Telegram ID, "
                 "@ник, историю действий и баланс. В топе можно скрыть ник. "
                 "При загрузке заданий Flyer получает твой Telegram ID и код языка "
                 "для подбора заданий. Выполнения проверяются по выданному сервисом коду." + notice,
@@ -1481,7 +1464,7 @@ class Menu:
             return
         empty = "😴 Заданий пока нет — загляни позже."
         if enabled and not allow:
-            empty += "\n\nТы отключил задания Flyer. Включить их можно через /privacy."
+            empty += "\n\nТы отключил задания Flyer. Включить их можно в разделе «Профиль → Настройки»."
         send(note + empty, [[button("↻ Обновить", "refresh")]] + BACK)
 
     @staticmethod
@@ -1503,25 +1486,60 @@ class Menu:
         )
 
 
-def mail_buttons(text):
+# В рассылку можно вставлять только переходы к пользовательским экранам.
+MAIL_SECTIONS = {
+    "earn": "Задания",
+    "invite": "Рефералы",
+    "profile": "Профиль",
+    "withdraw": "Вывод",
+    "info": "Статистика",
+    "help": "Инструкция",
+    "home": "Главное меню",
+}
+MAIL_ALIASES = {
+    **{label.casefold(): key for key, label in MAIL_SECTIONS.items()},
+    **{key: key for key in MAIL_SECTIONS},
+    "tasks": "earn",
+    "заработать звезды": "earn",
+    "заработать звёзды": "earn",
+    "referrals": "invite",
+    "refs": "invite",
+    "stats": "info",
+    "top": "info",
+    "start": "home",
+    "меню": "home",
+}
+
+
+def mail_buttons(text, previous=()):
     rows = []
     for line in text.splitlines():
         if not line.strip():
             continue
         parts = line.split("|", 1) if "|" in line else re.split(r"\s+[—–-]\s+", line.strip(), maxsplit=1)
+        target = MAIL_ALIASES.get(parts[-1].strip().casefold().removeprefix("/"))
+        if target:
+            title = parts[0].strip() if len(parts) == 2 else MAIL_SECTIONS[target]
+            if not title:
+                raise ValueError("Укажи подпись кнопки перед |.")
+            rows.append([button(title, "open:" + target)])
+            continue
         if len(parts) != 2 or not parts[0].strip():
-            raise ValueError("Каждая строка должна содержать название и ссылку через |.")
+            raise ValueError("Укажи раздел или напиши название и ссылку через |.")
         title, url = (part.strip() for part in parts)
         if re.fullmatch(r"@[a-zA-Z0-9_]{4,32}", url):
             url = "https://t.me/" + url[1:]
         elif url.startswith("t.me/"):
             url = "https://" + url
         if not safe_link(url):
-            raise ValueError("Проверь ссылки. Используй https:// или @ник.")
+            raise ValueError("Проверь название раздела, ссылку https:// или @ник.")
         rows.append([link_button(title, url)])
     if not rows:
-        raise ValueError("Пришли названия и ссылки или нажми «Без кнопок».")
-    return rows
+        raise ValueError("Выбери разделы, пришли ссылки или нажми «Без кнопок».")
+    # Явно заданная подпись заменяет стандартную кнопку того же раздела.
+    targets = {row[0].get("callback_data") for row in rows}
+    keep = [row for row in previous if "callback_data" in row[0] and row[0]["callback_data"] not in targets]
+    return keep + rows
 
 
 def mail_content(msg):
@@ -1565,19 +1583,31 @@ class MailingPanel:
             self.MAIL_BACK,
         )
 
-    def ask_buttons(self, post, send):
+    def ask_buttons(self, post, send, error=""):
         self.start_step("mail_buttons", post)
-        rows = [[button("Без кнопок", "mgr:mail:skip:" + self.nonce)]]
+        selected = {row[0].get("callback_data") for row in post["buttons"]}
+        choices = [
+            button(
+                ("✅ " if "open:" + target in selected else "＋ ") + title,
+                f"mgr:mail:pick:{target}:{self.nonce}",
+            )
+            for target, title in MAIL_SECTIONS.items()
+        ]
+        rows = [choices[i : i + 2] for i in range(0, len(choices), 2)]
+        if post["buttons"]:
+            rows.append([button("Предпросмотр", "mgr:mail:keep:" + self.nonce, "success")])
+        rows.append([button("Без кнопок", "mgr:mail:skip:" + self.nonce)])
         if post["photo"]:
             rows.append([button("✏️ Изменить подпись", "mgr:mail:caption:" + self.nonce)])
-        if post["buttons"]:
-            rows.append([button("Оставить кнопки", "mgr:mail:keep:" + self.nonce)])
         send(
+            (f"⚠️ {escape(error)}\n\n" if error else "") +
             "🔗 <b>Кнопки под сообщением</b>\n\n"
-            "Пришли все кнопки одним сообщением, каждую с новой строки.\n\n"
-            f"<code>Открыть бота | https://t.me/{escape(self.bot.username)}\n"
+            "Выбери разделы ниже и нажми «Предпросмотр». Повторное нажатие уберёт раздел.\n\n"
+            "Для своих подписей и ссылок пришли список одним сообщением, по кнопке на строку.\n\n"
+            "<code>Заработать ⭐ | Задания\n"
+            "Пригласить друга | Рефералы\n"
             "Наш канал | https://t.me/example</code>\n\n"
-            "Вместо ссылки можно указать @ник.",
+            "Новый список заменит старые ссылки. Выбранные разделы сохранятся.",
             rows + [[button("Отмена", "admin")]],
         )
 
@@ -1614,7 +1644,8 @@ class MailingPanel:
             self.actor,
             None,
             "👆 <b>Предпросмотр</b>\n\n"
-            f"Получателей сейчас — <b>{count}</b>. Бот пропустит тех, кто в бане или отключил рассылки. "
+            f"Получателей сейчас — <b>{count}</b>. В список входят все пользователи бота, "
+            "включая тех, кто в бане или раньше отключал рассылки. "
             "После запуска можно остановить оставшиеся отправки.",
             rows,
         )
@@ -1651,7 +1682,8 @@ class MailingPanel:
                 if self.step == "mail_post":
                     self.ask_buttons(mail_content(msg), send)
                 elif self.step == "mail_buttons":
-                    self.preview_mail(dict(post, buttons=mail_buttons(msg.get("text", ""))))
+                    rows = mail_buttons(msg.get("text", ""), post["buttons"])
+                    self.preview_mail(dict(post, buttons=rows))
                 elif self.step == "mail_caption":
                     caption = msg.get("text", "")
                     if not caption.strip() or len(caption) > 1024:
@@ -1660,10 +1692,21 @@ class MailingPanel:
                 else:
                     send("Проверь предпросмотр и нажми кнопку под ним.", [[button("Отмена", "admin")]])
             except ValueError as exc:
-                rows = [[button("Отмена", "admin")]]
                 if self.step == "mail_buttons":
-                    rows.insert(0, [button("Без кнопок", "mgr:mail:skip:" + self.nonce)])
-                send(escape(str(exc)), rows)
+                    self.ask_buttons(post, send, str(exc))
+                else:
+                    send(escape(str(exc)), [[button("Отмена", "admin")]])
+            return
+        if pick := re.fullmatch(r"mgr:mail:pick:([a-z]+):([0-9a-f]{12})", action):
+            target = pick[1]
+            if self.step != "mail_buttons" or pick[2] != self.nonce or target not in MAIL_SECTIONS:
+                send("Кнопка устарела. Используй последний список разделов.", stale)
+                return
+            data = "open:" + target
+            rows = [row for row in post["buttons"] if row[0].get("callback_data") != data]
+            if len(rows) == len(post["buttons"]):
+                rows.append([button(MAIL_SECTIONS[target], data)])
+            self.ask_buttons(dict(post, buttons=rows), send)
             return
         match = re.fullmatch(r"mgr:mail:(skip|keep|buttons|caption|clear|send):([0-9a-f]{12})", action)
         if not match or match[2] != self.nonce or post is None:
@@ -2609,15 +2652,19 @@ class Bot:
                     raise
         self.api("sendMessage", **payload)
 
-    def subscription_screen(self, uid, mid, text, rows, gift):
+    def subscription_screen(self, uid, mid, text, rows, gift, section=None):
         # Несколько открытых ссылок не мешают друг другу даже после перезапуска.
-        if gift:
+        if gift or section:
+            suffix = ":gift_" + gift if gift else ":open:" + section
             for row in rows:
                 for key in row:
                     data = key.get("callback_data", "")
                     if data in ("check", "tgcheck") or data.startswith(("join:", "tgjoin:")):
-                        key["callback_data"] = data + ":gift_" + gift
-            text += "\n\n🧾 После проверки бот активирует твой чек."
+                        key["callback_data"] = data + suffix
+            if gift:
+                text += "\n\n🧾 После проверки бот активирует твой чек."
+            else:
+                text += f"\n\nПосле проверки откроется раздел «{MAIL_SECTIONS[section]}»."
         self.screen(uid, mid, text, rows)
 
     def claim(self, uid, mid, code):
@@ -2630,7 +2677,7 @@ class Bot:
         text += f"\n\n💰 Баланс — {stars(self.eco.wallet(uid)['balance'])} ⭐"
         self.screen(uid, mid, text, [[button("Профиль", "profile"), button("В меню", "home")]])
 
-    def check_tgrass(self, sender, mid, action, gift=None):
+    def check_tgrass(self, sender, mid, action, gift=None, section=None):
         uid = sender["id"]
         owner = uid in self.admins
         try:
@@ -2658,7 +2705,7 @@ class Bot:
             rows += arrows + [[button("Проверить", "tgcheck", "success")]]
         if owner:
             rows.append([button("🛠 Админ-панель", "admin")])
-        self.subscription_screen(uid, mid, text, rows, gift)
+        self.subscription_screen(uid, mid, text, rows, gift, section)
         return False
 
     def handle(self, update):
@@ -2677,15 +2724,23 @@ class Bot:
             return
         owner = uid in self.admins
         panel = self.panel_for(uid) if owner else None
-        mid, payload, gift = None, "", None
+        mid, payload, gift, section = None, "", None, None
         if query:
             action = query.get("data") or "home"
+            mid = msg.get("message_id")
             continuation = re.fullmatch(
-                rf"(check|tgcheck|(?:join|tgjoin):[0-9]{{1,8}}):gift_({GIFT_CODE})", action
+                rf"(check|tgcheck|(?:join|tgjoin):[0-9]{{1,8}}):(?:gift_({GIFT_CODE})|open:([a-z]+))",
+                action,
             )
             if continuation:
-                action, gift = continuation.groups()
-            mid = msg.get("message_id")
+                action, gift, section = continuation.groups()
+            elif action.startswith("open:"):
+                # Исходный пост с кнопками остаётся доступным, даже если он содержит фото.
+                section = action[5:]
+                mid = None
+                action = section if section in MAIL_SECTIONS else "home"
+            if section not in MAIL_SECTIONS:
+                section = None
             try:
                 args = {"text": "Проверяю подписки…"} if action in ("check", "tgcheck") else {}
                 if action.startswith("done:"):
@@ -2716,7 +2771,6 @@ class Bot:
                 "/cancel": "admin" if owner else "home",
                 "/tasks": "earn",
                 "/withdraw": "withdraw",
-                "/privacy": "privacy",
                 "/top": "info",
             }.get(command, "home")
             if command in map(str, OPTIONS) and len(words) == 1:
@@ -2753,7 +2807,7 @@ class Bot:
                 return
             panel.handle(uid, mid, action, msg, sender)
             return
-        if owner:
+        if owner and not (query and panel.step == "mail_review"):
             panel.reset()
 
         code = self.db.register(uid, payload)
@@ -2761,11 +2815,9 @@ class Bot:
         if person["banned"] and not owner:
             self.screen(uid, mid, "Доступ к PopaGifts ограничен администратором.", [])
             return
-        if action in ("withdraw", "home"):
+        if (section or action) in ("withdraw", "home"):
             self.eco.cancel_quote(uid)
-        if action in (
-            "privacy", "hide", "unhide", "flyeron", "flyeroff", "help", "history", "mailoff", "mailon"
-        ):
+        if action in ("prefs", "hide", "unhide", "flyeron", "flyeroff", "help", "history"):
             self.menu.handle(uid, mid, action, sender, code)
             return
         channels = self.channels.listing(active=True)
@@ -2798,9 +2850,9 @@ class Bot:
             rows += [[button("Проверить", "check", "success")]]
             if owner:
                 rows.append([button("🛠 Админ-панель", "admin")])
-            self.subscription_screen(uid, mid, text, rows, gift)
+            self.subscription_screen(uid, mid, text, rows, gift, section)
             return
-        if self.tgrass_active and not self.check_tgrass(sender, mid, action, gift):
+        if self.tgrass_active and not self.check_tgrass(sender, mid, action, gift, section):
             return
         self.db.verify(uid)
         inviter = self.eco.reward_at_entry(uid)
@@ -2809,7 +2861,7 @@ class Bot:
         if gift:
             self.claim(uid, mid, gift)
             return
-        self.menu.handle(uid, mid, action, sender, code)
+        self.menu.handle(uid, mid, section or action, sender, code)
 
 
 def poll(bot):

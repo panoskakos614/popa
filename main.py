@@ -9,18 +9,12 @@
    Все имеют полный доступ, в том числе к балансам и заявкам на вывод.
    При нескольких администраторах заявка закрепляется за первым открывшим её.
    Если перевод не начат, её можно вернуть в очередь кнопкой «Освободить».
-4. Для дополнительных заданий задай FLYER_API_KEY. Не записывай ключи в этот файл.
-   Для обязательных подписок Tgrass укажи TGRASS_API_KEY из @tgrassbot.
-   Ключ включит проверку при первом подключении. Переключатель и тест доступны
-   в /admin → Каналы ОП → Tgrass. Выбор сохраняется между перезапусками.
-5. В Telegram открой /admin. В «Каналы ОП» настраивается вход, в «Задания» —
-   оплачиваемые подписки. Для своих каналов дай боту права администратора.
-   Сначала бот проверяет твои каналы, затем спонсоров Tgrass. Если оба вида ОП
-   выключены, вход свободный. В разделе заработка сначала открываются
-   свои задания в порядке добавления, затем задания Flyer. Успешная проверка ведёт
-   к следующей карточке. Пропущенные задания вернутся при новом входе в раздел.
-   В «Профиль → Настройки» можно отключить Flyer. Ранее выбранный отказ сохраняется.
-   Первоначальная цена Flyer — 1.00 балла, её можно менять в «Экономика · Flyer».
+4. Если Boostly уже подключён через TELEGRAM_API_BASE, сохрани эту переменную.
+   Статус текущего подключения доступен в /admin → Boostly.
+5. В /admin → Каналы ОП добавь каналы для доступа, в /admin → Задания —
+   подписки за звёзды. Для проверки назначь бота администратором этих каналов.
+   Задания показываются в порядке добавления. После проверки открывается
+   следующая карточка. Пропущенные задания вернутся при новом входе в раздел.
 6. Название аккаунта и @ник настраиваются в BotFather. Реферальные ссылки
    формируются по реальному нику бота. Старые ссылки этого бота продолжают работать.
 7. В /admin → Чеки создай ссылку на раздачу, укажи сумму на человека и лимит.
@@ -58,9 +52,6 @@ TELEGRAM_API_BASE задаёт корневой HTTPS-адрес доверен�
 
 Документация
 https://core.telegram.org/bots/api
-https://api.flyerhubs.com/redoc
-https://pypi.org/project/flyerapi/1.3.3/
-https://tgrass.space/integration
 """
 
 import html
@@ -77,7 +68,6 @@ from datetime import datetime, timedelta, timezone
 from html import escape
 from http.client import HTTPException, HTTPSConnection
 from pathlib import Path
-from typing import ClassVar
 from urllib.parse import urlencode, urlsplit
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -125,6 +115,8 @@ class Telegram:
         self.token = token
         host, self.prefix = telegram_endpoint()
         self.external = host not in ("api.telegram.org", "api.telegram.org:443")
+        # Только определяем режим. Адрес для сети берётся из TELEGRAM_API_BASE.
+        self.via_boostly = host.removesuffix(":443") == "www.boostlyofficial.online" and self.prefix == "/tg"
         self.session = HTTPSConnection(host, timeout=12)
         self.polling = HTTPSConnection(host, timeout=45)
 
@@ -455,19 +447,17 @@ class Economy:
         self.db.executescript("""
             CREATE TABLE IF NOT EXISTS settings(
               k TEXT PRIMARY KEY, v TEXT NOT NULL);
-            INSERT OR IGNORE INTO settings VALUES ('flyer_price','100'), ('flyer_on','1'), ('tgrass_on','1');
             INSERT OR IGNORE INTO settings VALUES ('ref_bonus','1200'), ('ref_required','5');
             CREATE TABLE IF NOT EXISTS people(
               uid INTEGER PRIMARY KEY REFERENCES users(id), username TEXT NOT NULL DEFAULT '',
-              hidden INTEGER NOT NULL DEFAULT 0, flyer_consent INTEGER NOT NULL DEFAULT -1,
+              hidden INTEGER NOT NULL DEFAULT 0,
               banned INTEGER NOT NULL DEFAULT 0);
             INSERT OR IGNORE INTO people(uid) SELECT id FROM users;
             CREATE TABLE IF NOT EXISTS jobs(
               id INTEGER PRIMARY KEY AUTOINCREMENT, src TEXT NOT NULL, owner INTEGER NOT NULL,
-              resource TEXT NOT NULL, title TEXT NOT NULL, links TEXT NOT NULL, signature TEXT,
+              resource TEXT NOT NULL, title TEXT NOT NULL, links TEXT NOT NULL,
               cents INTEGER NOT NULL CHECK(cents>0), enabled INTEGER NOT NULL DEFAULT 1,
               updated TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, UNIQUE(src,owner,resource));
-            CREATE UNIQUE INDEX IF NOT EXISTS signature_once ON jobs(signature) WHERE signature IS NOT NULL;
             CREATE INDEX IF NOT EXISTS offers ON jobs(owner,enabled,src);
             CREATE TEMP TABLE IF NOT EXISTS task_skips(
               uid INTEGER NOT NULL, job INTEGER NOT NULL, PRIMARY KEY(uid,job)) WITHOUT ROWID;
@@ -507,10 +497,6 @@ class Economy:
 
     def setting(self, key):
         return self.one("SELECT v FROM settings WHERE k=?", (key,))[0]
-
-    def set(self, key, value):
-        with self.db:
-            self.db.execute("UPDATE settings SET v=? WHERE k=?", (str(value), key))
 
     def ref_terms(self):
         return ReferralTerms(int(self.setting("ref_bonus")), int(self.setting("ref_required")))
@@ -630,7 +616,7 @@ class Economy:
         return self.one("SELECT * FROM people WHERE uid=?", (uid,))
 
     def flag(self, uid, col, value):
-        if col not in ("hidden", "flyer_consent", "banned"):
+        if col not in ("hidden", "banned"):
             raise ValueError("Неизвестная настройка.")
         with self.db:
             self.db.execute(f"UPDATE people SET {col}=? WHERE uid=?", (int(value), uid))
@@ -675,7 +661,7 @@ class Economy:
         ).fetchall()
 
     def get_job(self, key):
-        return self.one("SELECT * FROM jobs WHERE id=?", (key,))
+        return self.one("SELECT * FROM jobs WHERE id=? AND src='manual' AND owner=0", (key,))
 
     def add_manual(self, ch, cents):
         with self.db:
@@ -694,36 +680,6 @@ class Economy:
                 "UPDATE jobs SET enabled=? WHERE id=? AND src='manual' AND enabled>=0", (value, key)
             )
 
-    def store_offers(self, uid, offers):
-        cost = int(self.setting("flyer_price"))
-        with self.db:
-            for ref, title, links, signature in offers:
-                # Не заменяем уже выданную подпись и цену, пока предложение активно.
-                self.db.execute(
-                    """INSERT OR IGNORE INTO jobs(src,owner,resource,title,links,signature,cents)
-                    VALUES('flyer',?,?,?,?,?,?)""",
-                    (uid, ref, title, json.dumps(links), signature, cost),
-                )
-                item = self.one(
-                    "SELECT * FROM jobs WHERE src='flyer' AND owner=? AND resource=?", (uid, ref)
-                )
-                if item and item["enabled"] == 0:
-                    self.db.execute(
-                        """UPDATE OR IGNORE jobs SET enabled=1,signature=?,title=?,links=?,
-                        cents=?,updated=CURRENT_TIMESTAMP WHERE id=? AND signature<>?
-                        AND NOT EXISTS (SELECT 1 FROM ledger WHERE uid=? AND kind='task' AND ref=?)""",
-                        (
-                            signature,
-                            title,
-                            json.dumps(links),
-                            cost,
-                            item["id"],
-                            signature,
-                            uid,
-                            str(item["id"]),
-                        ),
-                    )
-
     def restart_queue(self, uid):
         with self.db:
             self.db.execute("DELETE FROM task_skips WHERE uid=?", (uid,))
@@ -732,25 +688,19 @@ class Economy:
         with self.db:
             self.db.execute("INSERT OR IGNORE INTO task_skips(uid,job) VALUES (?,?)", (uid, key))
 
-    def next_job(self, uid, flyer):
-        # Два независимых поиска по индексу offers. Сначала всегда свои задания.
-        for src, owner in (("manual", 0), ("flyer", uid)):
-            if src == "flyer" and not flyer:
-                return None
-            found = self.one(
-                """
-                SELECT j.* FROM jobs j
-                WHERE j.owner=? AND j.src=? AND j.enabled=1
-                AND NOT EXISTS (SELECT 1 FROM ledger
-                                WHERE uid=? AND kind='task' AND ref=CAST(j.id AS TEXT))
-                AND NOT EXISTS (SELECT 1 FROM task_skips WHERE uid=? AND job=j.id)
-                ORDER BY j.id LIMIT 1
-                """,
-                (owner, src, uid, uid),
-            )
-            if found is not None:
-                return found
-        return None
+    def next_job(self, uid):
+        # В старых базах могут остаться карточки внешних сервисов.
+        return self.one(
+            """
+            SELECT j.* FROM jobs j
+            WHERE j.owner=0 AND j.src='manual' AND j.enabled=1
+            AND NOT EXISTS (SELECT 1 FROM ledger
+                            WHERE uid=? AND kind='task' AND ref=CAST(j.id AS TEXT))
+            AND NOT EXISTS (SELECT 1 FROM task_skips WHERE uid=? AND job=j.id)
+            ORDER BY j.id LIMIT 1
+            """,
+            (uid, uid),
+        )
 
     def has_task(self, uid, key):
         return bool(
@@ -769,19 +719,13 @@ class Economy:
             if (
                 not j
                 or j["enabled"] != 1
-                or j["owner"] not in (0, uid)
                 or quoted != j["cents"]
                 or self.has_task(uid, key)
                 or self.person(uid)["banned"]
             ):
                 return 0, None
             self._entry(uid, "task", key, quoted)
-            if j["src"] == "flyer":
-                self.dismiss_inside(uid, key)
             return quoted, self._reward_inviter(uid, self.ref_terms())
-
-    def dismiss_inside(self, uid, key):
-        self.db.execute("UPDATE jobs SET enabled=0 WHERE id=? AND src='flyer' AND owner=?", (key, uid))
 
     def adjust(self, uid, cents, token):
         with self.db:
@@ -863,7 +807,7 @@ class Economy:
             return self.payout(key)
 
 
-# Внешние сервисы. Ссылки проверяются до отправки кнопок в Telegram.
+# Проверка ссылок для кнопок рассылки.
 
 
 def safe_link(link):
@@ -876,143 +820,6 @@ def safe_link(link):
         return bool(parts.scheme == "https" and parts.hostname and "@" not in parts.netloc)
     except ValueError:
         return False
-
-
-class FlyerUnavailable(Exception):
-    pass
-
-
-class Flyer:
-    TYPES: ClassVar = {
-        "start bot": "Запусти бота",
-        "subscribe channel": "Подпишись на канал",
-        "give boost": "Поддержи канал голосом",
-        "follow link": "Перейди по ссылке",
-        "perform action": "Выполни задание",
-    }
-
-    def __init__(self, key):
-        self.key = key
-
-    def request(self, method, **fields):
-        if not self.key:
-            raise FlyerUnavailable()
-        conn = HTTPSConnection("api.flyerhubs.com", timeout=6)
-        try:
-            data = json.dumps(dict(key=self.key, **fields)).encode()
-            conn.request("POST", "/" + method, body=data, headers={"Content-Type": "application/json"})
-            response = conn.getresponse()
-            if response.status != 200:
-                raise FlyerUnavailable()
-            obj = json.loads(response.read(2_000_000))
-            if not isinstance(obj, dict) or not obj or obj.get("error"):
-                raise FlyerUnavailable()
-            return obj
-        except (OSError, HTTPException, ValueError, RecursionError):
-            raise FlyerUnavailable() from None
-        finally:
-            conn.close()
-
-    def offers(self, uid, lang):
-        items = self.request("get_tasks", user_id=uid, language_code=lang or "ru", limit=5).get("result")
-        if not isinstance(items, list):
-            raise FlyerUnavailable()
-        offers = []
-        for t in items[:5]:
-            if not isinstance(t, dict) or t.get("status") not in ("incomplete", "abort"):
-                continue
-            signature, links = t.get("signature"), t.get("links")
-            if not isinstance(signature, str) or not 1 <= len(signature) <= 4096:
-                continue
-            if (
-                not isinstance(links, list)
-                or not 1 <= len(links) <= 6
-                or not all(map(safe_link, links))
-            ):
-                continue
-            action = str(t.get("task", ""))
-            label = self.TYPES.get(action, "Выполни задание")
-            name = t.get("name") or t.get("title") or ""
-            title = label + (" · " + name[:60] if isinstance(name, str) and name else "")
-            ref = str(t.get("task_id") or json.dumps(sorted(set(links))))
-            offers.append((ref, title, links, signature))
-        return offers
-
-    def check(self, signature):
-        result = self.request("check_task", signature=signature).get("result")
-        if not isinstance(result, str):
-            raise FlyerUnavailable()
-        return result.strip().lower()
-
-
-# Обязательные подписки Tgrass не создают оплачиваемых заданий.
-
-
-class TgrassUnavailable(Exception):
-    """Сообщение для администратора без ключа и содержимого ответа сервиса."""
-
-
-class Tgrass:
-    ACTIONS: ClassVar = {
-        "bot": "Запустить бота",
-        "channel": "Подписаться",
-        "folder": "Открыть папку",
-        "resource": "Перейти",
-    }
-
-    def __init__(self, key):
-        self.key = key
-
-    def request(self, sender):
-        if not self.key or self.key == os.getenv("BOT_TOKEN", "").strip():
-            raise TgrassUnavailable("Проверь TGRASS_API_KEY. Нужен ключ из @tgrassbot.")
-        body = {
-            "tg_user_id": sender["id"],
-            "is_premium": sender.get("is_premium") is True,
-            "lang": sender.get("language_code") or "ru",
-        }
-        conn = HTTPSConnection("tgrass.space", timeout=5)
-        try:
-            conn.request(
-                "POST",
-                "/offers",
-                body=json.dumps(body).encode(),
-                headers={"Auth": self.key, "Content-Type": "application/json"},
-            )
-            response = conn.getresponse()
-            if response.status in (401, 403):
-                raise TgrassUnavailable("Tgrass отклонил ключ. Проверь TGRASS_API_KEY в Railway.")
-            if response.status != 200:
-                raise TgrassUnavailable(f"Tgrass вернул ошибку HTTP {response.status}.")
-            return json.loads(response.read(1_000_000))
-        except (OSError, HTTPException, ValueError, RecursionError):
-            raise TgrassUnavailable("Не удалось получить ответ Tgrass. Попробуй позже.") from None
-        finally:
-            conn.close()
-
-    def pending(self, sender):
-        data = self.request(sender)
-        if not isinstance(data, dict) or data.get("error"):
-            raise TgrassUnavailable("Ошибка ответа Tgrass. Проверь подключение и ключ.")
-        status = data.get("status")
-        if status in ("ok", "no_offers"):
-            return []
-        if status != "not_ok" or not isinstance(data.get("offers"), list):
-            raise TgrassUnavailable("Не удалось определить статус подписок Tgrass.")
-        links = {}
-        for item in data["offers"]:
-            if not isinstance(item, dict) or item.get("subscribed") is True:
-                continue
-            url = item.get("link")
-            if not safe_link(url) or url in links:
-                continue
-            action = self.ACTIONS.get(str(item.get("type")), "Открыть")
-            name = item.get("name")
-            title = " ".join(name.split())[:40] if isinstance(name, str) else ""
-            links[url] = action + (" · " + title if title else f" №{len(links) + 1}")
-        if not links:
-            raise TgrassUnavailable("Tgrass требует подписку, но не вернул доступных ссылок.")
-        return [(label, url) for url, label in links.items()]
 
 
 # Рассылки. Один процесс бота и один фоновый отправитель на базу SQLite.
@@ -1267,7 +1074,7 @@ class Menu:
             send(
                 "❗ <b>Инструкция · PopaGifts</b>\n\n"
                 "<b>Как заработать?</b>\nНажми «Заработать звезды». Открой задание, выполни его и нажми «Проверить». "
-                "Следующее задание откроется автоматически. Сначала идут задания PopaGifts, потом Flyer. "
+                "Следующее задание откроется автоматически. "
                 "Пропущенные задания вернутся при новом входе. "
                 "Обязательные подписки для входа не входят в число заданий.\n\n"
                 "<b>Как активировать чек?</b>\nОткрой ссылку чека и нажми «Запустить». "
@@ -1281,11 +1088,9 @@ class Menu:
                 "⭐ — внутренние баллы PopaGifts.",
                 [[button("⚙️ Настройки", "prefs")]] + BACK,
             )
-        elif action in ("prefs", "hide", "unhide", "flyeroff", "flyeron"):
+        elif action in ("prefs", "hide", "unhide"):
             if action in ("hide", "unhide"):
                 e.flag(uid, "hidden", action == "hide")
-            if action in ("flyeroff", "flyeron"):
-                e.flag(uid, "flyer_consent", action == "flyeron")
             p = e.person(uid)
             rows = [
                 [
@@ -1295,27 +1100,12 @@ class Menu:
                     )
                 ]
             ]
-            if self.bot.flyer.key:
-                active = p["flyer_consent"] != 0
-                rows.append(
-                    [
-                        button(
-                            "Отключить Flyer" if active else "Разрешить Flyer",
-                            "flyeroff" if active else "flyeron",
-                        )
-                    ]
-                )
             notice = ""
-            if self.bot.tgrass_active:
-                notice = (
-                    "\n\nДля проверки обязательных подписок Tgrass получает твой Telegram ID, "
-                    "код языка и статус Telegram Premium."
-                )
+            if getattr(self.bot.api, "external", False):
+                notice = "\n\nВходящие и исходящие сообщения проходят через сторонний сервер Bot API."
             send(
                 "⚙️ <b>Настройки</b>\n\nДля учёта заданий, рефералов и заявок бот сохраняет Telegram ID, "
-                "@ник, историю действий и баланс. В топе можно скрыть ник. "
-                "При загрузке заданий Flyer получает твой Telegram ID и код языка "
-                "для подбора заданий. Выполнения проверяются по выданному сервисом коду." + notice,
+                "@ник, историю действий и баланс. В топе можно скрыть ник." + notice,
                 rows + BACK,
             )
         elif action == "withdraw" or action == "history" or action.startswith(("cash:", "sendcash:")):
@@ -1323,7 +1113,7 @@ class Menu:
         elif action in ("earn", "optin", "localonly", "refresh") or action.startswith(
             ("jobs:", "job:", "done:", "skip:")
         ):
-            self.tasks(send, uid, action, sender, p)
+            self.tasks(send, uid, action)
         else:
             rows = [
                 [button("Заработать звезды", "earn", "primary")],
@@ -1431,20 +1221,14 @@ class Menu:
             [[button("Мои заявки", "history")]] + BACK,
         )
 
-    def tasks(self, send, uid, action, sender, p):
+    def tasks(self, send, uid, action):
         """Каждое действие открывает одну карточку в том же сообщении."""
-        e, flyer = self.e, self.bot.flyer
-        enabled = bool(flyer.key and e.setting("flyer_on") == "1")
-        # Кнопки в старом, уже отправленном сообщении продолжают работать.
-        if action in ("optin", "localonly"):
-            e.flag(uid, "flyer_consent", action == "optin")
-            p = e.person(uid)
-        allow = enabled and p["flyer_consent"] != 0
+        e = self.e
         if action in ("earn", "optin", "localonly"):
             e.restart_queue(uid)
 
         note = ""
-        job = e.next_job(uid, allow)
+        job = e.next_job(uid)
         event = re.fullmatch(r"(done|skip):([0-9]{1,18})(?::([0-9]{1,10}))?", action)
         if event:
             cmd, key = event[1], int(event[2])
@@ -1461,7 +1245,7 @@ class Menu:
                     return
             elif cmd == "skip":
                 e.skip_job(uid, key)
-                job = e.next_job(uid, allow)
+                job = e.next_job(uid)
             elif event[3] != str(job["cents"]):
                 self.task_card(
                     send, job, "Условия изменились. Проверь сумму и нажми «Проверить» ещё раз.\n\n"
@@ -1469,11 +1253,8 @@ class Menu:
                 return
             else:
                 try:
-                    if job["src"] == "manual":
-                        ok = self.bot.subscribed(int(job["resource"]), uid)
-                    else:
-                        ok = flyer.check(job["signature"]) in ("complete", "completed")
-                except (ApiError, FlyerUnavailable):
+                    ok = self.bot.subscribed(int(job["resource"]), uid)
+                except ApiError:
                     self.task_card(send, job, "Не удалось проверить задание. Попробуй ещё раз.\n\n")
                     return
                 if not ok:
@@ -1489,36 +1270,19 @@ class Menu:
                     )
                     if inviter:
                         self.bot.notify_referral(inviter, uid)
-                job = e.next_job(uid, allow)
+                job = e.next_job(uid)
 
-        # Пока есть задания владельца или сохранённые предложения, сеть не нужна.
-        if job is None and allow:
-            try:
-                e.store_offers(uid, flyer.offers(uid, sender.get("language_code")))
-                job = e.next_job(uid, True)
-            except FlyerUnavailable:
-                send(
-                    note + "Задания Flyer сейчас недоступны. Попробуй обновить позже.",
-                    [[button("↻ Обновить", "refresh")]] + BACK,
-                )
-                return
         if job is not None:
             self.task_card(send, job, note)
             return
         empty = "😴 Заданий пока нет — загляни позже."
-        if enabled and not allow:
-            empty += "\n\nТы отключил задания Flyer. Включить их можно в разделе «Профиль → Настройки»."
         send(note + empty, [[button("↻ Обновить", "refresh")]] + BACK)
 
     @staticmethod
     def task_card(send, job, note=""):
         links = json.loads(job["links"])
-        local = job["src"] == "manual"
-        task = ("Подпишись на канал " if local else "") + escape(job["title"])
-        rows = []
-        for i, url in enumerate(links, 1):
-            label = "Подписаться" if local else ("Открыть" if len(links) == 1 else f"Открыть {i}")
-            rows.append([dict(link_button(label, url), style="primary")])
+        task = "Подпишись на канал " + escape(job["title"])
+        rows = [[dict(link_button("Подписаться", url), style="primary")] for url in links]
         key = job["id"]
         rows.append([button("Проверить", f"done:{key}:{job['cents']}", "success")])
         rows.append([button("Пропустить", f"skip:{key}"), button("Назад", "home")])
@@ -1872,7 +1636,7 @@ class Manager:
             f"{notice}👥 <b>Рефералы</b>\n\n"
             f"За одного друга — <b>{terms.reward}</b>\n"
             f"Нужно заданий — <b>{terms.required}</b>\n\n"
-            "Считаются выполненные задания PopaGifts и Flyer. При значении 0 достаточно "
+            "Учитываются и ранее выполненные задания. При значении 0 достаточно "
             "войти в бот и пройти обязательные подписки, если они включены.\n\n"
             "Новые условия действуют и для уже приглашённых друзей. "
             "Выплаченные награды остаются без изменений.",
@@ -1916,7 +1680,7 @@ class Manager:
 
     def manager(self, action, msg, send):
         # Вызывается из Panel.handle только после сверки ADMIN_ID.
-        e, f = self.bot.eco, self.bot.flyer
+        e = self.bot.eco
         root = [[button("‹ Админ-панель", "admin")]]
         jobs = [[button("‹ Задания", "mgr:jobs")]]
         pending = [[button("‹ Выводы", "mgr:cash")]]
@@ -2004,15 +1768,6 @@ class Manager:
                         + cancel,
                     )
                     return
-                elif self.step == "flyer_price":
-                    v = price(text)
-                    e.set("flyer_price", v)
-                    self.reset()
-                    send(
-                        f"Новые задания Flyer — {stars(v)} ⭐. В уже выданных заданиях цена сохранится.",
-                        root,
-                    )
-                    return
                 elif self.step == "lookup":
                     if not re.fullmatch(r"[0-9]{1,16}", text) or not e.person(int(text)):
                         raise ValueError("Такого ID пока нет в боте. Введи числовой ID ещё раз.")
@@ -2052,6 +1807,24 @@ class Manager:
             )
         elif m := re.fullmatch(r"mgr:(gift|gift_stop|gift_close):([0-9]{1,18})", action):
             self.gift_card(int(m[2]), send, m[1])
+        elif action == "mgr:boostly":
+            api = self.bot.api
+            if getattr(api, "via_boostly", False):
+                info = (
+                    "🟢 Бот получает обновления через адрес Boostly.\n\n"
+                    f"Личных сообщений с момента запуска — <b>{self.bot.received_messages}</b>. "
+                    "Нажатия кнопок в счётчик не входят.\n\n"
+                    "Для теста отправь боту /id и нажми «Обновить». "
+                    "Зачёт сообщений проверь в самом Boostly."
+                )
+            elif getattr(api, "external", False):
+                info = "Указан другой адрес Bot API. Проверь TELEGRAM_API_BASE в Railway."
+            else:
+                info = "Бот работает напрямую через Telegram. Проверь TELEGRAM_API_BASE в Railway."
+            send(
+                f"📡 <b>Boostly · @{escape(self.bot.username)}</b>\n\n" + info,
+                [[button("Обновить", "mgr:boostly")]] + root,
+            )
         elif action == "mgr:refs":
             self.referrals(send)
         elif action in ("mgr:ref_bonus", "mgr:ref_required"):
@@ -2071,44 +1844,9 @@ class Manager:
                 "ссылку на пост. Это задание с наградой. Обязательные подписки настраиваются отдельно.",
                 cancel,
             )
-        elif action == "mgr:price":
-            self.start_step("flyer_price")
-            send(
-                "Какую награду указывать в новых заданиях Flyer? Введи сумму в ⭐, например 0.50.", cancel
-            )
         elif action == "mgr:user":
             self.start_step("lookup")
             send("Введи числовой Telegram ID пользователя из его профиля.", cancel)
-        elif action in ("mgr:flyer", "mgr:enable", "mgr:disable", "mgr:ping"):
-            status = ""
-            if action == "mgr:ping" and f.key:
-                try:
-                    f.request("get_me")
-                    status = "✅ Flyer ответил на запрос.\n\n"
-                except FlyerUnavailable:
-                    status = "⚠️ Нет подтверждения. Проверь FLYER_API_KEY и доступность Flyer.\n\n"
-            if action in ("mgr:enable", "mgr:disable"):
-                e.set("flyer_on", int(action == "mgr:enable"))
-            active = e.setting("flyer_on") == "1"
-            setting = ("Включён" if active else "Отключён") if f.key else "Добавь FLYER_API_KEY в Railway"
-            rows = [[button("👥 Рефералы", "mgr:refs")], [button("Изменить награду Flyer", "mgr:price")]]
-            if f.key:
-                rows += [
-                    [
-                        button(
-                            "Отключить Flyer" if active else "Включить Flyer",
-                            "mgr:disable" if active else "mgr:enable",
-                        )
-                    ],
-                    [button("Проверить подключение", "mgr:ping")],
-                ]
-            send(
-                f"{status}<b>Flyer · Экономика</b>\n\n{setting}\n"
-                f"Награда за задание — {stars(int(e.setting('flyer_price')))} ⭐\n"
-                f"{e.ref_terms().summary()}\n\n"
-                "Награды являются внутренними баллами. Выплаты проводишь ты вручную.",
-                rows + root,
-            )
         elif m := re.fullmatch(r"mgr:(jobs|cash)(?::([0-9]{1,8}))?", action):
             manual = m[1] == "jobs"
             items = e.manual() if manual else e.payouts()
@@ -2116,7 +1854,6 @@ class Manager:
             if manual:
                 rows = [
                     [button("➕ Добавить задание", "mgr:add", "success")],
-                    [button("Flyer и размер награды", "mgr:flyer")],
                 ]
                 rows += [
                     [
@@ -2327,40 +2064,7 @@ class Panel(Manager, MailingPanel):
     def inspect(self, ref):
         return inspect_channel(self.bot.api, self.bot.bot_id, ref)
 
-    def tgrass_settings(self, send, action, sender, back):
-        service = self.bot.tgrass
-        rows = []
-        if not service.key:
-            info = (
-                "⚪ Ключ пока не задан.\n\nПолучи ключ для своего бота в @tgrassbot. "
-                "В Railway открой Variables сервиса бота и добавь <code>TGRASS_API_KEY</code>. "
-                "Примени изменения через Deploy. Ключ в чат отправлять не нужно."
-            )
-        else:
-            if action in ("op:tg_on", "op:tg_off"):
-                self.bot.eco.set("tgrass_on", int(action == "op:tg_on"))
-            active = self.bot.tgrass_active
-            info = "🟢 Проверка включена." if active else "⚪ Проверка выключена."
-            info += (
-                "\n\nСначала проверяются твои каналы, затем спонсоры Tgrass. "
-                "За обязательные подписки звёзды не начисляются.\n\n"
-                "«Проверить подключение» запросит список спонсоров для твоего аккаунта."
-            )
-            if action == "op:tg_test":
-                try:
-                    pending = service.pending(sender)
-                    info += f"\n\n✅ Tgrass ответил. Осталось выполнить — {len(pending)}."
-                except TgrassUnavailable as exc:
-                    info += "\n\n⚠️ " + escape(str(exc))
-            rows.append([button("Проверить подключение", "op:tg_test")])
-            if active:
-                rows.append([button("Выключить Tgrass", "op:tg_off", "danger")])
-            else:
-                rows.append([button("Включить Tgrass", "op:tg_on", "success")])
-        rows += [[link_button("Открыть @tgrassbot", "https://t.me/tgrassbot")], back]
-        send("🌱 <b>Tgrass · Обязательные подписки</b>\n\n" + info, rows)
-
-    def handle(self, uid, mid, action, msg, sender=None):
+    def handle(self, uid, mid, action, msg):
         def send(text, rows):
             self.bot.screen(uid, mid, text, rows)
 
@@ -2384,10 +2088,8 @@ class Panel(Manager, MailingPanel):
             channels = self.store.listing()
             on = sum(ch.enabled for ch in channels)
             details = f"Обязательных каналов — <b>{on}</b> из {len(channels)}."
-            if self.bot.tgrass_active:
-                details += "\n🟢 Обязательные подписки Tgrass включены."
-            elif not on:
-                details = "Сейчас вход свободный. Добавь канал или подключи Tgrass в разделе «Каналы ОП»."
+            if not on:
+                details = "Сейчас вход свободный. Для проверки подписок добавь канал в «Каналы ОП»."
             o = self.bot.eco.overview()
             total_jobs = sum(j["enabled"] for j in self.bot.eco.manual())
             send(
@@ -2399,7 +2101,7 @@ class Panel(Manager, MailingPanel):
                         button(f"💸 Выводы ({o['pending']})", "mgr:cash"),
                     ],
                     [
-                        button("📊 Экономика · Flyer", "mgr:flyer", "success"),
+                        button("📡 Boostly", "mgr:boostly"),
                         button("💰 Балансы", "mgr:user"),
                     ],
                     [button("👥 Рефералы", "mgr:refs"), button("🧾 Чеки", "mgr:gifts")],
@@ -2492,9 +2194,6 @@ class Panel(Manager, MailingPanel):
             return
 
         self.reset()
-        if action in ("op:tgrass", "op:tg_on", "op:tg_off", "op:tg_test"):
-            self.tgrass_settings(send, action, sender or {"id": uid}, back)
-            return
         if action == "op:list" or re.fullmatch(r"op:list:[0-9]{1,8}", action):
             page = 0 if action == "op:list" else int(action.rsplit(":", 1)[1])
             channels = self.store.listing()
@@ -2506,15 +2205,9 @@ class Panel(Manager, MailingPanel):
                 if channels
                 else "Здесь появятся обязательные подписки."
             )
-            active = self.bot.tgrass_active
-            if active:
-                body += "\n\nПосле твоих каналов бот проверяет подписки Tgrass."
-            elif not on:
+            if not on:
                 body += "\n\nСейчас вход свободный."
-            rows = [
-                [button("➕ Добавить канал", "op:add", "success")],
-                [button(("🟢 " if active else "⚪ ") + "Tgrass", "op:tgrass")],
-            ]
+            rows = [[button("➕ Добавить канал", "op:add", "success")]]
             rows += [
                 [button(("🟢 " if ch.enabled else "⚪ ") + ch.title[:40], f"op:show:{ch.key}")]
                 for ch in subset
@@ -2546,7 +2239,7 @@ class Panel(Manager, MailingPanel):
             self.store.remove(key)
             send(
                 "Канал удалён из списка ОП."
-                + ("" if self.store.listing(True) or self.bot.tgrass_active else " Теперь вход свободный."),
+                + ("" if self.store.listing(True) else " Теперь вход свободный."),
                 [back],
             )
             return
@@ -2554,7 +2247,7 @@ class Panel(Manager, MailingPanel):
         if task == "off":
             ch = replace(ch, enabled=False)
             self.store.save(ch)
-            if not self.store.listing(True) and not self.bot.tgrass_active:
+            if not self.store.listing(True):
                 info = "Теперь вход свободный.\n\n"
         if task in ("on", "test"):
             try:
@@ -2634,8 +2327,7 @@ class Bot:
         self.channels = Channels(db.db)
         self.eco = Economy(db.db)
         self.mail = MailQueue(db.db)
-        self.flyer = Flyer(os.getenv("FLYER_API_KEY", "").strip())
-        self.tgrass = Tgrass(os.getenv("TGRASS_API_KEY", "").strip())
+        self.received_messages = 0
         self.additional = tuple(additional)
         self.panels = {}
         with self.db.db:
@@ -2647,10 +2339,6 @@ class Bot:
     @property
     def admins(self):
         return tuple(dict.fromkeys(x for x in (self.admin_id, *self.additional) if x))
-
-    @property
-    def tgrass_active(self):
-        return bool(self.tgrass.key and self.eco.setting("tgrass_on") == "1")
 
     @property
     def panel(self):
@@ -2702,7 +2390,7 @@ class Bot:
             for row in rows:
                 for key in row:
                     data = key.get("callback_data", "")
-                    if data in ("check", "tgcheck") or data.startswith(("join:", "tgjoin:")):
+                    if data == "check" or data.startswith("join:"):
                         key["callback_data"] = data + suffix
             if gift:
                 text += "\n\n🧾 После проверки бот активирует твой чек."
@@ -2719,37 +2407,6 @@ class Bot:
             text = f"✅ <b>Чек активирован!</b>\nНа баланс зачислено <b>{stars(cents)} ⭐</b>."
         text += f"\n\n💰 Баланс — {stars(self.eco.wallet(uid)['balance'])} ⭐"
         self.screen(uid, mid, text, [[button("Профиль", "profile"), button("В меню", "home")]])
-
-    def check_tgrass(self, sender, mid, action, gift=None, section=None):
-        uid = sender["id"]
-        owner = uid in self.admins
-        try:
-            pending = self.tgrass.pending(sender)
-        except TgrassUnavailable as exc:
-            log.warning("Проверка ОП недоступна. %s", exc)
-            text = "⚠️ Сейчас не удаётся проверить подписки. Попробуй ещё раз чуть позже."
-            rows = [[button("Проверить ещё раз", "tgcheck", "success")]]
-            if owner:
-                text += "\n\n" + escape(str(exc))
-                rows.append([button("Настройки Tgrass", "op:tgrass")])
-        else:
-            if not pending:
-                return True
-            match = re.fullmatch(r"tgjoin:([0-9]{1,8})", action)
-            subset, arrows = page_of(pending, int(match[1]) if match else 0, "tgjoin")
-            text = (
-                "⚠️ <b>Обязательные подписки · PopaGifts</b>\n\n"
-                "Выполни действия по кнопкам ниже и нажми «Проверить» ✅"
-            )
-            if action == "tgcheck":
-                text += "\n\nПока подтверждены не все подписки."
-            text += f"\nОсталось — <b>{len(pending)}</b>."
-            rows = [[dict(link_button(label, url), style="primary")] for label, url in subset]
-            rows += arrows + [[button("Проверить", "tgcheck", "success")]]
-        if owner:
-            rows.append([button("🛠 Админ-панель", "admin")])
-        self.subscription_screen(uid, mid, text, rows, gift, section)
-        return False
 
     def handle(self, update):
         query = update.get("callback_query")
@@ -2771,8 +2428,11 @@ class Bot:
         if query:
             action = query.get("data") or "home"
             mid = msg.get("message_id")
+            # Сохраняем переходы из ранее отправленных сообщений с чеками и кнопками.
+            if action.startswith(("tgcheck", "tgjoin:")):
+                action = action[2:]
             continuation = re.fullmatch(
-                rf"(check|tgcheck|(?:join|tgjoin):[0-9]{{1,8}}):(?:gift_({GIFT_CODE})|open:([a-z]+))",
+                rf"(check|join:[0-9]{{1,8}}):(?:gift_({GIFT_CODE})|open:([a-z]+))",
                 action,
             )
             if continuation:
@@ -2785,7 +2445,7 @@ class Bot:
             if section not in MAIL_SECTIONS:
                 section = None
             try:
-                args = {"text": "Проверяю подписки…"} if action in ("check", "tgcheck") else {}
+                args = {"text": "Проверяю подписки…"} if action == "check" else {}
                 if action.startswith("done:"):
                     args = {"text": "Проверяю задание…"}
                 self.api("answerCallbackQuery", callback_query_id=query["id"], **args)
@@ -2848,7 +2508,7 @@ class Bot:
                     [[button("‹ В меню", "home")]],
                 )
                 return
-            panel.handle(uid, mid, action, msg, sender)
+            panel.handle(uid, mid, action, msg)
             return
         if owner and not (query and panel.step == "mail_review"):
             panel.reset()
@@ -2860,7 +2520,7 @@ class Bot:
             return
         if (section or action) in ("withdraw", "home"):
             self.eco.cancel_quote(uid)
-        if action in ("prefs", "hide", "unhide", "flyeron", "flyeroff", "help", "history"):
+        if action in ("prefs", "hide", "unhide", "help", "history"):
             self.menu.handle(uid, mid, action, sender, code)
             return
         channels = self.channels.listing(active=True)
@@ -2895,8 +2555,6 @@ class Bot:
                 rows.append([button("🛠 Админ-панель", "admin")])
             self.subscription_screen(uid, mid, text, rows, gift, section)
             return
-        if self.tgrass_active and not self.check_tgrass(sender, mid, action, gift, section):
-            return
         self.db.verify(uid)
         inviter = self.eco.reward_at_entry(uid)
         if inviter:
@@ -2920,6 +2578,10 @@ def poll(bot):
                 allowed_updates=["message", "callback_query"],
             )
         except ApiError as exc:
+            if getattr(bot.api, "external", False) and exc.code in (401, 403, 404):
+                raise SystemExit(
+                    f"Сторонний Bot API вернул {exc.code} на getUpdates. Проверь адрес и подключение."
+                ) from None
             if exc.code in (401, 404):
                 raise SystemExit("Telegram отклонил токен. Проверь BOT_TOKEN.") from None
             if exc.code == 409:
@@ -2931,6 +2593,10 @@ def poll(bot):
             continue
         delay = 1
         for update in updates:
+            if (update.get("message") or {}).get("chat", {}).get("type") == "private":
+                bot.received_messages += 1
+                if bot.received_messages == 1 and getattr(bot.api, "via_boostly", False):
+                    log.info("Boostly · getUpdates — получено первое личное сообщение.")
             for attempt in range(3):
                 try:
                     bot.handle(update)

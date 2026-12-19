@@ -26,6 +26,10 @@
 7. В /admin → Чеки создай ссылку на раздачу, укажи сумму на человека и лимит.
    Участник получает баллы после проверки подписок, один раз на каждый чек.
    Чек можно закрыть досрочно. Уже полученные баллы остаются у участников.
+8. В /admin → Рассылка пришли текст или одно фото с подписью. Для кнопок
+   введи по одной строке в формате «Название | https://t.me/канал».
+   Проверь предпросмотр и подтверди отправку. В том же разделе доступны ход
+   рассылки и остановка. Пользователь может отключить рассылки через /privacy.
 
 Баллы ⭐ ведутся внутри PopaGifts. В /admin → Рефералы меняются награда и число
 заданий. По умолчанию за друга начисляется 12 ⭐ после 5 проверенных заданий.
@@ -56,6 +60,7 @@ import os
 import re
 import secrets
 import sqlite3
+import threading
 import time
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
@@ -111,8 +116,21 @@ class Telegram:
                 )
             except (OSError, HTTPException, ValueError):
                 conn.close()
-                if attempt or method == "sendMessage":
+                if attempt or method in ("sendMessage", "sendPhoto"):
                     raise ApiError(method, 0) from None
+
+
+def setup_commands(api):
+    """Добавляем /start первым в меню личных чатов, сохраняя остальные команды."""
+    scope = {"type": "all_private_chats"}
+    try:
+        current = api("getMyCommands", scope=scope) or api("getMyCommands")
+        commands = [{"command": "start", "description": "Открыть главное меню"}]
+        commands += [item for item in current if item["command"] != "start"]
+        api("setMyCommands", scope=scope, commands=commands[:100])
+        api("setChatMenuButton", menu_button={"type": "commands"})
+    except ApiError as exc:
+        log.warning("Не удалось обновить меню /start. %s", exc)
 
 
 # Кнопки и постраничные списки Telegram.
@@ -953,6 +971,191 @@ class Tgrass:
         return [(label, url) for url, label in links.items()]
 
 
+# Рассылки. Один процесс бота и один фоновый отправитель на базу SQLite.
+
+
+def mail_post(api, uid, post):
+    """Предпросмотр и рассылка используют одни и те же параметры Telegram."""
+    params = {"chat_id": uid}
+    if post.get("buttons"):
+        params["reply_markup"] = {"inline_keyboard": post["buttons"]}
+    if post.get("photo"):
+        params["photo"] = post["photo"]
+        if post["text"]:
+            params["caption"] = post["text"]
+            if post.get("entities"):
+                params["caption_entities"] = post["entities"]
+        return api("sendPhoto", **params)
+    params["text"] = post["text"]
+    if post.get("entities"):
+        params["entities"] = post["entities"]
+    params["link_preview_options"] = {"is_disabled": True}
+    return api("sendMessage", **params)
+
+
+def mail_status(job):
+    name = {
+        "running": "идёт отправка",
+        "stopping": "остановка",
+        "stopped": "остановлена",
+        "done": "завершена",
+    }[job["status"]]
+    left = job["total"] - sum(job[k] for k in ("sent", "failed", "unknown", "skipped"))
+    text = (
+        f"📣 Рассылка №{job['id']} · {name}\n\n"
+        f"Получателей — {job['total']}\n"
+        f"✅ Отправлено — {job['sent']}\n"
+        f"Не удалось отправить — {job['failed']}\n"
+        f"Без подтверждения Telegram — {job['unknown']}\n"
+        f"Пропущено — {job['skipped']}"
+    )
+    if left:
+        text += f"\nОсталось — {left}"
+    return text
+
+
+class MailQueue:
+    AUDIENCE = """SELECT uid FROM people WHERE banned=0
+        AND NOT EXISTS (SELECT 1 FROM mail_optouts WHERE uid=people.uid)"""
+
+    def __init__(self, db):
+        self.db = db
+        db.executescript("""
+            CREATE TABLE IF NOT EXISTS mail_optouts(uid INTEGER PRIMARY KEY);
+            CREATE TABLE IF NOT EXISTS mail_jobs(
+                id INTEGER PRIMARY KEY AUTOINCREMENT, actor INTEGER NOT NULL,
+                status TEXT NOT NULL, content TEXT, total INTEGER NOT NULL,
+                sent INTEGER NOT NULL DEFAULT 0, failed INTEGER NOT NULL DEFAULT 0,
+                unknown INTEGER NOT NULL DEFAULT 0, skipped INTEGER NOT NULL DEFAULT 0,
+                retry_at REAL NOT NULL DEFAULT 0);
+            CREATE TABLE IF NOT EXISTS mail_queue(
+                uid INTEGER PRIMARY KEY, in_flight INTEGER NOT NULL DEFAULT 0,
+                retries INTEGER NOT NULL DEFAULT 0);
+            CREATE INDEX IF NOT EXISTS mail_sending ON mail_queue(uid) WHERE in_flight=1;
+        """)
+
+    def subscribed(self, uid):
+        return not self.db.execute("SELECT 1 FROM mail_optouts WHERE uid=?", (uid,)).fetchone()
+
+    def subscription(self, uid, enabled):
+        with self.db:
+            if enabled:
+                self.db.execute("DELETE FROM mail_optouts WHERE uid=?", (uid,))
+            else:
+                self.db.execute("INSERT OR IGNORE INTO mail_optouts VALUES(?)", (uid,))
+
+    def latest(self):
+        cur = self.db.cursor()
+        cur.row_factory = sqlite3.Row
+        return cur.execute("SELECT * FROM mail_jobs ORDER BY id DESC LIMIT 1").fetchone()
+
+    def audience(self):
+        return self.db.execute("SELECT COUNT(*) FROM (" + self.AUDIENCE + ")").fetchone()[0]
+
+    def enqueue(self, actor, post):
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            last = self.latest()
+            if last and last["status"] in ("running", "stopping"):
+                raise ValueError("Уже идёт рассылка. Дождись её окончания.")
+            total = self.db.execute("INSERT INTO mail_queue(uid) " + self.AUDIENCE).rowcount
+            if not total:
+                raise ValueError("Пока нет получателей.")
+            self.db.execute(
+                "INSERT INTO mail_jobs(actor,status,content,total) VALUES (?,'running',?,?)",
+                (actor, json.dumps(post, ensure_ascii=False), total),
+            )
+            return self.latest()
+
+    def stop(self, key):
+        with self.db:
+            self.db.execute(
+                "UPDATE mail_jobs SET status='stopping' WHERE id=? AND status='running'", (key,)
+            )
+
+    def step(self, api, admins):
+        job = self.latest()
+        if not job or job["status"] in ("done", "stopped"):
+            return 1
+        if job["status"] == "running" and job["actor"] in admins and job["retry_at"] > time.time():
+            return 1
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            job = self.latest()
+            key = job["id"]
+            # После рестарта не дублируем отправку с неизвестным результатом.
+            unclear = self.db.execute("DELETE FROM mail_queue WHERE in_flight=1").rowcount
+            if unclear:
+                self.db.execute("UPDATE mail_jobs SET unknown=unknown+? WHERE id=?", (unclear, key))
+            stopping = job["status"] == "stopping" or job["actor"] not in admins
+            target = self.db.execute("SELECT uid,retries FROM mail_queue ORDER BY uid LIMIT 1").fetchone()
+            if stopping or not target:
+                skipped = self.db.execute("DELETE FROM mail_queue").rowcount
+                self.db.execute(
+                    "UPDATE mail_jobs SET status=?, skipped=skipped+?, content=NULL WHERE id=?",
+                    ("stopped" if stopping else "done", skipped, key),
+                )
+                report = self.latest()
+            else:
+                uid, retries = target
+                if not self.db.execute(self.AUDIENCE + " AND uid=?", (uid,)).fetchone():
+                    self.db.execute("DELETE FROM mail_queue WHERE uid=?", (uid,))
+                    self.db.execute("UPDATE mail_jobs SET skipped=skipped+1 WHERE id=?", (key,))
+                    return 0.01
+                self.db.execute("UPDATE mail_queue SET in_flight=1 WHERE uid=?", (uid,))
+                report = None
+
+        # Сетевые запросы не удерживают блокировку базы и не мешают основному боту.
+        if report:
+            if report["actor"] in admins:
+                try:
+                    api("sendMessage", chat_id=report["actor"], text=mail_status(report))
+                except ApiError as exc:
+                    log.warning("Отчёт доступен в админ-панели. %s", exc)
+            return 1
+        result, retry_at = "sent", 0
+        try:
+            mail_post(api, uid, json.loads(job["content"]))
+        except ApiError as exc:
+            if exc.code == 429:
+                retry_at = time.time() + max(1, exc.retry_after)
+                if retries < 4:
+                    with self.db:
+                        self.db.execute(
+                            "UPDATE mail_queue SET in_flight=0,retries=retries+1 WHERE uid=?", (uid,)
+                        )
+                        self.db.execute("UPDATE mail_jobs SET retry_at=? WHERE id=?", (retry_at, key))
+                    return 1
+            if not exc.code or exc.code >= 500:
+                result, retry_at = "unknown", time.time() + 3
+            else:
+                result = "failed"
+                if exc.code in (401, 404):
+                    self.stop(key)
+        with self.db:
+            self.db.execute("DELETE FROM mail_queue WHERE uid=?", (uid,))
+            self.db.execute(
+                f"UPDATE mail_jobs SET {result}={result}+1, retry_at=? WHERE id=?", (retry_at, key)
+            )
+        return 0.06
+
+
+def run_mailer(path, token, admins, stop):
+    db = sqlite3.connect(path, timeout=10)
+    try:
+        queue = MailQueue(db)
+        api = Telegram(token)
+        while not stop.is_set():
+            try:
+                delay = queue.step(api, admins)
+            except sqlite3.Error as exc:
+                log.warning("Рассылка ждёт доступа к базе. %s", exc)
+                delay = 2
+            stop.wait(delay)
+    finally:
+        db.close()
+
+
 # Пользовательские экраны PopaGifts.
 
 BACK = [[button("Назад", "home")]]
@@ -1046,7 +1249,9 @@ class Menu:
                 "Администратор выполняет заявки вручную. При отказе звёзды вернутся на баланс.\n\n"
                 "⭐ — внутренние баллы PopaGifts. Настройки приватности доступны по команде /privacy."
             )
-        elif action in ("privacy", "hide", "unhide", "flyeroff", "flyeron"):
+        elif action in ("privacy", "hide", "unhide", "flyeroff", "flyeron", "mailoff", "mailon"):
+            if action in ("mailoff", "mailon"):
+                self.bot.mail.subscription(uid, action == "mailon")
             if action in ("hide", "unhide"):
                 e.flag(uid, "hidden", action == "hide")
             if action in ("flyeroff", "flyeron"):
@@ -1070,6 +1275,10 @@ class Menu:
                         )
                     ]
                 )
+            if self.bot.mail.subscribed(uid):
+                rows.append([button("Отключить рассылки", "mailoff")])
+            else:
+                rows.append([button("Включить рассылки", "mailon")])
             notice = ""
             if self.bot.tgrass_active:
                 notice = (
@@ -1098,12 +1307,8 @@ class Menu:
             ]
             if uid in self.bot.admins:
                 rows.append([button("🛠 Админ-панель", "admin")])
-            extra = ""
-            if self.bot.flyer.key and e.setting("flyer_on") == "1" and p["flyer_consent"] != 0:
-                extra = "\n\n<i>Для подбора заданий Flyer получает ID и язык. Настройки — /privacy.</i>"
             send(
-                f"<b>PopaGifts</b>\n\n🔗 Получи личную ссылку — жми «Рефералы».\n\n"
-                f"👥 {terms.summary()}{extra}",
+                f"<b>PopaGifts</b>\n\n🔗 Получи личную ссылку — жми «Рефералы».\n\n👥 {terms.summary()}",
                 rows,
             )
 
@@ -1296,6 +1501,196 @@ class Menu:
             "После выполнения нажми «Проверить».",
             rows,
         )
+
+
+def mail_buttons(text):
+    rows = []
+    for line in text.splitlines():
+        if not line.strip():
+            continue
+        parts = line.split("|", 1) if "|" in line else re.split(r"\s+[—–-]\s+", line.strip(), maxsplit=1)
+        if len(parts) != 2 or not parts[0].strip():
+            raise ValueError("Каждая строка должна содержать название и ссылку через |.")
+        title, url = (part.strip() for part in parts)
+        if re.fullmatch(r"@[a-zA-Z0-9_]{4,32}", url):
+            url = "https://t.me/" + url[1:]
+        elif url.startswith("t.me/"):
+            url = "https://" + url
+        if not safe_link(url):
+            raise ValueError("Проверь ссылки. Используй https:// или @ник.")
+        rows.append([link_button(title, url)])
+    if not rows:
+        raise ValueError("Пришли названия и ссылки или нажми «Без кнопок».")
+    return rows
+
+
+def mail_content(msg):
+    if msg.get("media_group_id"):
+        raise ValueError("Пришли одно фото отдельным сообщением, без альбома.")
+    photo = msg.get("photo")
+    if photo:
+        file_id = max(photo, key=lambda p: p.get("width", 0) * p.get("height", 0))["file_id"]
+        text, entities = msg.get("caption", ""), msg.get("caption_entities", [])
+    else:
+        file_id = None
+        text, entities = msg.get("text", ""), msg.get("entities", [])
+        if not text.strip():
+            raise ValueError("Пришли текст или одно фото. При загрузке фото выбери отправку как изображение.")
+    if len(text) > (1024 if photo else 4096):
+        limit = "подпись до 1024" if photo else "текст до 4096"
+        raise ValueError(f"Сократи {limit} символов.")
+    return {"text": text, "entities": entities, "photo": file_id, "buttons": []}
+
+
+class MailingPanel:
+    MAIL_BACK = [[button("‹ Админ-панель", "admin")]]
+
+    def mail_page(self, send):
+        self.reset()
+        queue = self.bot.mail
+        job = queue.latest()
+        if job and job["status"] in ("running", "stopping"):
+            rows = [[button("Обновить", "mgr:mail")]]
+            if job["status"] == "running":
+                rows.append([button("Остановить", f"mgr:mail:stop:{job['id']}", "danger")])
+            send(mail_status(job), rows + self.MAIL_BACK)
+            return
+        previous = "\n\n" + mail_status(job) if job else ""
+        self.start_step("mail_post")
+        send(
+            f"📣 <b>Рассылка</b> · Получателей — {queue.audience()}\n\n"
+            "Пришли текст или одно фото с подписью. Подпись можно добавить и следующим шагом. "
+            "Затем добавь кнопки и проверь, как выглядит сообщение. "
+            "Отправка начнётся только после подтверждения." + previous,
+            self.MAIL_BACK,
+        )
+
+    def ask_buttons(self, post, send):
+        self.start_step("mail_buttons", post)
+        rows = [[button("Без кнопок", "mgr:mail:skip:" + self.nonce)]]
+        if post["photo"]:
+            rows.append([button("✏️ Изменить подпись", "mgr:mail:caption:" + self.nonce)])
+        if post["buttons"]:
+            rows.append([button("Оставить кнопки", "mgr:mail:keep:" + self.nonce)])
+        send(
+            "🔗 <b>Кнопки под сообщением</b>\n\n"
+            "Пришли все кнопки одним сообщением, каждую с новой строки.\n\n"
+            f"<code>Открыть бота | https://t.me/{escape(self.bot.username)}\n"
+            "Наш канал | https://t.me/example</code>\n\n"
+            "Вместо ссылки можно указать @ник.",
+            rows + [[button("Отмена", "admin")]],
+        )
+
+    def preview_mail(self, post):
+        try:
+            mail_post(self.bot.api, self.actor, post)
+        except ApiError as exc:
+            if exc.code == 429:
+                msg = f"Подожди {max(1, exc.retry_after)} сек. и повтори предпросмотр."
+            else:
+                msg = "Не удалось показать пост. Проверь фото, текст и ссылки."
+            self.start_step("mail_buttons", post)
+            self.bot.screen(
+                self.actor,
+                None,
+                "⚠️ " + msg + " Рассылка не запущена.",
+                [
+                    [button("Повторить предпросмотр", "mgr:mail:keep:" + self.nonce)],
+                    [button("Изменить кнопки", "mgr:mail:buttons:" + self.nonce)],
+                    [button("Начать заново", "mgr:mail"), button("Отмена", "admin")],
+                ],
+            )
+            return
+        self.start_step("mail_review", post)
+        count = self.bot.mail.audience()
+        rows = []
+        if count:
+            rows.append([button("📣 Отправить всем", "mgr:mail:send:" + self.nonce, "success")])
+        rows.append([button("Изменить кнопки", "mgr:mail:buttons:" + self.nonce)])
+        if post["photo"]:
+            rows.append([button("Изменить подпись", "mgr:mail:caption:" + self.nonce)])
+        rows.append([button("Заменить пост", "mgr:mail"), button("Отмена", "admin")])
+        self.bot.screen(
+            self.actor,
+            None,
+            "👆 <b>Предпросмотр</b>\n\n"
+            f"Получателей сейчас — <b>{count}</b>. Бот пропустит тех, кто в бане или отключил рассылки. "
+            "После запуска можно остановить оставшиеся отправки.",
+            rows,
+        )
+
+    def mail_manager(self, action, msg, send):
+        if action == "mgr:mail":
+            self.mail_page(send)
+            return
+        if m := re.fullmatch(r"mgr:mail:(stop|confirm):([0-9]{1,18})", action):
+            key = int(m[2])
+            if m[1] == "stop":
+                send(
+                    f"Остановить рассылку №{key}? Уже отправленные сообщения останутся у получателей.",
+                    [
+                        [
+                            button("Остановить", f"mgr:mail:confirm:{key}", "danger"),
+                            button("Отмена", "mgr:mail"),
+                        ]
+                    ],
+                )
+            else:
+                self.bot.mail.stop(key)
+                self.mail_page(send)
+            return
+        stale = [[button("Открыть рассылку", "mgr:mail")]]
+        if (self.step or "").startswith("mail_") and time.monotonic() >= self.expires:
+            self.reset()
+        if not (self.step or "").startswith("mail_"):
+            send("Этот черновик уже недоступен.", stale)
+            return
+        post = self.draft
+        if action == "mgr:input":
+            try:
+                if self.step == "mail_post":
+                    self.ask_buttons(mail_content(msg), send)
+                elif self.step == "mail_buttons":
+                    self.preview_mail(dict(post, buttons=mail_buttons(msg.get("text", ""))))
+                elif self.step == "mail_caption":
+                    caption = msg.get("text", "")
+                    if not caption.strip() or len(caption) > 1024:
+                        raise ValueError("Пришли текст подписи длиной от 1 до 1024 символов.")
+                    self.ask_buttons(dict(post, text=caption, entities=msg.get("entities", [])), send)
+                else:
+                    send("Проверь предпросмотр и нажми кнопку под ним.", [[button("Отмена", "admin")]])
+            except ValueError as exc:
+                rows = [[button("Отмена", "admin")]]
+                if self.step == "mail_buttons":
+                    rows.insert(0, [button("Без кнопок", "mgr:mail:skip:" + self.nonce)])
+                send(escape(str(exc)), rows)
+            return
+        match = re.fullmatch(r"mgr:mail:(skip|keep|buttons|caption|clear|send):([0-9a-f]{12})", action)
+        if not match or match[2] != self.nonce or post is None:
+            send("Кнопка устарела. Используй последний предпросмотр.", stale)
+            return
+        cmd = match[1]
+        if cmd == "send" and self.step == "mail_review":
+            try:
+                self.bot.mail.enqueue(self.actor, post)
+            except ValueError as exc:
+                send(escape(str(exc)), stale)
+                return
+            self.mail_page(send)
+        elif cmd in ("skip", "keep") and self.step == "mail_buttons":
+            self.preview_mail(post if cmd == "keep" else dict(post, buttons=[]))
+        elif cmd == "buttons":
+            self.ask_buttons(post, send)
+        elif cmd == "caption" and post["photo"]:
+            self.start_step("mail_caption", post)
+            send(
+                "Пришли новую подпись к фото одним текстовым сообщением.",
+                [[button("Убрать подпись", "mgr:mail:clear:" + self.nonce)], [button("Отмена", "admin")]],
+            )
+        elif cmd == "clear" and self.step == "mail_caption":
+            self.ask_buttons(dict(post, text="", entities=[]), send)
+        else:
+            send("Эта кнопка уже недоступна.", stale)
 
 
 # Настройка спонсорских заданий, проверка заявок и балансов.
@@ -1825,7 +2220,7 @@ class Manager:
 # Личная админ-панель. Ни один callback не даёт прав сам по себе.
 
 
-class Panel(Manager):
+class Panel(Manager, MailingPanel):
     def __init__(self, bot, actor):
         self.actor = actor
         self.bot = bot
@@ -1887,6 +2282,11 @@ class Panel(Manager):
             send("Этот раздел доступен только администратору бота.", [[button("‹ В меню", "home")]])
             return
 
+        if action.startswith("mgr:mail") or (
+            action == "mgr:input" and (self.step or "").startswith("mail_")
+        ):
+            self.mail_manager(action, msg, send)
+            return
         if action.startswith("mgr:"):
             self.manager(action, msg, send)
             return
@@ -1917,7 +2317,7 @@ class Panel(Manager):
                         button("💰 Балансы", "mgr:user"),
                     ],
                     [button("👥 Рефералы", "mgr:refs"), button("🧾 Чеки", "mgr:gifts")],
-                    [button("👤 Инфо и бан", "mgr:user")],
+                    [button("📣 Рассылка", "mgr:mail"), button("👤 Инфо и бан", "mgr:user")],
                     [button("‹ В меню бота", "home")],
                 ],
             )
@@ -2147,6 +2547,7 @@ class Bot:
         self.username, self.bot_id, self.admin_id = username, bot_id, admin_id
         self.channels = Channels(db.db)
         self.eco = Economy(db.db)
+        self.mail = MailQueue(db.db)
         self.flyer = Flyer(os.getenv("FLYER_API_KEY", "").strip())
         self.tgrass = Tgrass(os.getenv("TGRASS_API_KEY", "").strip())
         self.additional = tuple(additional)
@@ -2362,7 +2763,9 @@ class Bot:
             return
         if action in ("withdraw", "home"):
             self.eco.cancel_quote(uid)
-        if action in ("privacy", "hide", "unhide", "flyeron", "flyeroff", "help", "history"):
+        if action in (
+            "privacy", "hide", "unhide", "flyeron", "flyeroff", "help", "history", "mailoff", "mailon"
+        ):
             self.menu.handle(uid, mid, action, sender, code)
             return
         channels = self.channels.listing(active=True)
@@ -2443,7 +2846,9 @@ def poll(bot):
                         raise SystemExit("Проверь BOT_TOKEN.") from None
                     if exc.code == 429:
                         time.sleep(max(1, exc.retry_after))
-                    elif (not exc.code or exc.code >= 500) and exc.method != "sendMessage":
+                    elif (not exc.code or exc.code >= 500) and exc.method not in (
+                        "sendMessage", "sendPhoto"
+                    ):
                         time.sleep(2**attempt)
                     else:
                         break
@@ -2452,7 +2857,8 @@ def poll(bot):
 
 def main():
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
-    api = Telegram(os.getenv("BOT_TOKEN", "").strip())
+    token = os.getenv("BOT_TOKEN", "").strip()
+    api = Telegram(token)
     admins = parse_admins(os.getenv("ADMIN_ID", ""), os.getenv("ADMIN_IDS", ""))
     mount = os.getenv("RAILWAY_VOLUME_MOUNT_PATH")
     if not mount and os.getenv("RAILWAY_PROJECT_ID"):
@@ -2478,7 +2884,8 @@ def main():
             time.sleep(max(delay, exc.retry_after))
             delay = min(delay * 2, 60)
 
-    db = Referrals(folder / f"referrals-{me['id']}.sqlite3")
+    path = folder / f"referrals-{me['id']}.sqlite3"
+    db = Referrals(path)
     try:
         bot = Bot(api, db, me["username"], me["id"], admins[0] if admins else None, admins[1:])
         if not admins:
@@ -2494,8 +2901,18 @@ def main():
                     "Исправь настройки или убери старые CHANNEL_ID и CHANNEL_URL "
                     "и добавь канал через /admin."
                 ) from None
-        log.info("Бот @%s запущен. Проверь /start в Telegram.", me["username"])
-        poll(bot)
+        setup_commands(api)
+        stop = threading.Event()
+        worker = threading.Thread(
+            target=run_mailer, args=(path, token, bot.admins, stop), name="broadcast", daemon=True
+        )
+        worker.start()
+        try:
+            log.info("Бот @%s запущен. Проверь /start в Telegram.", me["username"])
+            poll(bot)
+        finally:
+            stop.set()
+            worker.join(timeout=2)
     finally:
         db.close()
 

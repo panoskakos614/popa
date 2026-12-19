@@ -23,9 +23,15 @@
    Первоначальная цена Flyer — 1.00 балла, её можно менять в «Экономика · Flyer».
 6. Название аккаунта и @ник настраиваются в BotFather. Реферальные ссылки
    формируются по реальному нику бота. Старые ссылки этого бота продолжают работать.
+7. В /admin → Чеки создай ссылку на раздачу, укажи сумму на человека и лимит.
+   Участник получает баллы после проверки подписок, один раз на каждый чек.
+   Чек можно закрыть досрочно. Уже полученные баллы остаются у участников.
 
-Баллы ⭐ ведутся внутри PopaGifts. Пригласивший получает 12 баллов за нового
-пользователя после 5 проверенных заданий. Суммы от администратора не считаются
+Баллы ⭐ ведутся внутри PopaGifts. В /admin → Рефералы меняются награда и число
+заданий. По умолчанию за друга начисляется 12 ⭐ после 5 проверенных заданий.
+При пороге 0 достаточно пройти обязательные подписки. При снижении порога
+бот до подтверждения покажет сумму начислений за уже приглашённых друзей.
+Ранее выданные награды сохраняются. Суммы от администратора не считаются
 заработком. Баланс резервируется только после подтверждения заявки пользователем.
 Выплаты и Premium администратор отправляет самостоятельно, затем отмечает заявку
 в /admin → Выводы. Отказ возвращает резерв. Реальных переводов код не выполняет.
@@ -318,11 +324,10 @@ try:
     KYIV = ZoneInfo("Europe/Kyiv")
 except ZoneInfoNotFoundError:
     KYIV = timezone.utc
-REF_BONUS = 1200
-REQUIRED = 5
 PAYOUTS = (15, 25, 50, 100)
 PREMIUM = 350
 OPTIONS = PAYOUTS + (PREMIUM,)
+GIFT_CODE = r"[A-Za-z0-9_-]{24}"
 
 
 def stars(n):
@@ -338,6 +343,38 @@ def price(text, signed=False):
     if not v:
         raise ValueError("Сумма не может быть нулевой.")
     return -v if text.startswith("-") else v
+
+
+def quantity(text, minimum=1):
+    if not re.fullmatch(r"[0-9]{1,6}", text) or int(text) < minimum:
+        raise ValueError(f"Введи целое число от {minimum} до 999999.")
+    return int(text)
+
+
+@dataclass(frozen=True)
+class ReferralTerms:
+    cents: int
+    required: int
+
+    @property
+    def reward(self):
+        return stars(self.cents).removesuffix(".00") + " ⭐"
+
+    @property
+    def condition(self):
+        n = self.required
+        if not n:
+            return "пройти проверку при входе, без заданий"
+        form = "заданий"
+        if n % 100 not in (11, 12, 13, 14):
+            if n % 10 == 1:
+                form = "задание"
+            elif n % 10 in (2, 3, 4):
+                form = "задания"
+        return f"выполнить {n} {form}"
+
+    def summary(self):
+        return f"За друга — <b>{self.reward}</b>. Ему нужно {self.condition}."
 
 
 def beginning(period, now=None):
@@ -357,6 +394,7 @@ class Economy:
             CREATE TABLE IF NOT EXISTS settings(
               k TEXT PRIMARY KEY, v TEXT NOT NULL);
             INSERT OR IGNORE INTO settings VALUES ('flyer_price','100'), ('flyer_on','1'), ('tgrass_on','1');
+            INSERT OR IGNORE INTO settings VALUES ('ref_bonus','1200'), ('ref_required','5');
             CREATE TABLE IF NOT EXISTS people(
               uid INTEGER PRIMARY KEY REFERENCES users(id), username TEXT NOT NULL DEFAULT '',
               hidden INTEGER NOT NULL DEFAULT 0, flyer_consent INTEGER NOT NULL DEFAULT -1,
@@ -377,6 +415,12 @@ class Economy:
               created TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, UNIQUE(uid,kind,ref));
             CREATE UNIQUE INDEX IF NOT EXISTS referral_once ON ledger(ref) WHERE kind='ref';
             CREATE INDEX IF NOT EXISTS activity ON ledger(kind,created,uid);
+            CREATE TABLE IF NOT EXISTS gift_checks(
+              id INTEGER PRIMARY KEY AUTOINCREMENT, code TEXT NOT NULL UNIQUE, creator INTEGER NOT NULL,
+              cents INTEGER NOT NULL CHECK(cents BETWEEN 1 AND 99999999),
+              capacity INTEGER NOT NULL CHECK(capacity BETWEEN 1 AND 999999),
+              closed INTEGER NOT NULL DEFAULT 0, created TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
+            CREATE INDEX IF NOT EXISTS gift_claims ON ledger(ref) WHERE kind='gift';
             CREATE TABLE IF NOT EXISTS payouts(
               id INTEGER PRIMARY KEY AUTOINCREMENT, uid INTEGER NOT NULL REFERENCES users(id),
               username TEXT NOT NULL, cents INTEGER NOT NULL CHECK(cents>0),
@@ -405,6 +449,110 @@ class Economy:
     def set(self, key, value):
         with self.db:
             self.db.execute("UPDATE settings SET v=? WHERE k=?", (str(value), key))
+
+    def ref_terms(self):
+        return ReferralTerms(int(self.setting("ref_bonus")), int(self.setting("ref_required")))
+
+    # Одно правило для обычного начисления и пересчёта при снижении порога.
+    ELIGIBLE = """
+        SELECT u.invited_by AS inviter, u.id AS friend
+        FROM users u JOIN people p ON p.uid=u.id JOIN people a ON a.uid=u.invited_by
+        WHERE u.verified_at IS NOT NULL AND NOT p.banned AND NOT a.banned
+        AND NOT EXISTS (SELECT 1 FROM ledger WHERE kind='ref' AND ref=CAST(u.id AS TEXT))
+        AND (?=0 OR (SELECT COUNT(*) FROM ledger WHERE uid=u.id AND kind='task')>=?)
+    """
+
+    def ref_preview(self, old, new):
+        if new.required >= old.required:
+            return 0
+        return self.one(
+            "SELECT COUNT(*) FROM (" + self.ELIGIBLE + ")", (new.required, new.required)
+        )[0]
+
+    def set_ref_terms(self, old, new, expected):
+        if not (1 <= new.cents <= 99999999 and 0 <= new.required <= 999999):
+            raise ValueError("Проверь сумму и количество заданий.")
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            if old != self.ref_terms() or expected != self.ref_preview(old, new):
+                raise ValueError("Условия или число начислений изменились. Проверь их ещё раз.")
+            self.db.executemany(
+                "UPDATE settings SET v=? WHERE k=?",
+                [(str(new.cents), "ref_bonus"), (str(new.required), "ref_required")],
+            )
+            if expected:
+                self.db.execute(
+                    "INSERT INTO ledger(uid,kind,ref,amount) SELECT inviter,'ref',friend,? FROM ("
+                    + self.ELIGIBLE
+                    + ")",
+                    (new.cents, new.required, new.required),
+                )
+
+    def _reward_inviter(self, uid, terms):
+        eligible = self.one(self.ELIGIBLE + " AND u.id=?", (terms.required, terms.required, uid))
+        if eligible:
+            self._entry(eligible["inviter"], "ref", uid, terms.cents)
+            return eligible["inviter"]
+        return None
+
+    def reward_at_entry(self, uid):
+        if self.setting("ref_required") != "0":
+            return None
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            terms = self.ref_terms()
+            if terms.required == 0:
+                return self._reward_inviter(uid, terms)
+        return None
+
+    # Каждая активация — одна запись в ledger. UNIQUE(uid,kind,ref) защищает от повторов.
+    GIFTS = """
+        SELECT g.*, (SELECT COUNT(*) FROM ledger WHERE kind='gift' AND ref=CAST(g.id AS TEXT)) AS used
+        FROM gift_checks g
+    """
+
+    def gifts(self):
+        return self.rows(self.GIFTS + " ORDER BY g.closed, (used>=g.capacity), g.id DESC").fetchall()
+
+    def gift(self, key):
+        return self.one(self.GIFTS + " WHERE g.id=?", (key,))
+
+    def create_gift(self, actor, cents, capacity):
+        if not (1 <= cents <= 99999999 and 1 <= capacity <= 999999):
+            raise ValueError("Проверь сумму и число активаций.")
+        with self.db:
+            key = self.db.execute(
+                "INSERT INTO gift_checks(code,creator,cents,capacity) VALUES (?,?,?,?)",
+                (secrets.token_urlsafe(18), actor, cents, capacity),
+            ).lastrowid
+        return key
+
+    def close_gift(self, key):
+        with self.db:
+            self.db.execute("UPDATE gift_checks SET closed=1 WHERE id=?", (key,))
+
+    def redeem_gift(self, uid, code):
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            if not self.one(
+                """SELECT 1 FROM users u JOIN people p ON p.uid=u.id
+                   WHERE u.id=? AND u.verified_at IS NOT NULL AND NOT p.banned""",
+                (uid,),
+            ):
+                raise ValueError("Сначала пройди проверку входа.")
+            item = self.one(self.GIFTS + " WHERE g.code=?", (code,))
+            if not item:
+                raise ValueError("Чек не найден. Проверь ссылку.")
+            if self.one(
+                "SELECT 1 FROM ledger WHERE uid=? AND kind='gift' AND ref=?", (uid, str(item["id"]))
+            ):
+                raise ValueError("Ты уже получил награду по этому чеку.")
+            if item["closed"]:
+                raise ValueError("Администратор закрыл этот чек.")
+            if item["used"] >= item["capacity"]:
+                raise ValueError("Все активации этого чека уже разобрали.")
+            self._entry(uid, "gift", item["id"], item["cents"])
+            return item["cents"]
 
     def seen(self, uid, username):
         with self.db:
@@ -568,16 +716,7 @@ class Economy:
             self._entry(uid, "task", key, quoted)
             if j["src"] == "flyer":
                 self.dismiss_inside(uid, key)
-            inviter = self.one("SELECT invited_by FROM users WHERE id=?", (uid,))[0]
-            if (
-                inviter
-                and self.wallet(uid)["done"] >= REQUIRED
-                and not self.person(inviter)["banned"]
-                and not self.one("SELECT 1 FROM ledger WHERE kind='ref' AND ref=?", (str(uid),))
-            ):
-                self._entry(inviter, "ref", uid, REF_BONUS)
-                return quoted, inviter
-            return quoted, None
+            return quoted, self._reward_inviter(uid, self.ref_terms())
 
     def dismiss_inside(self, uid, key):
         self.db.execute("UPDATE jobs SET enabled=0 WHERE id=? AND src='flyer' AND owner=?", (key, uid))
@@ -840,19 +979,20 @@ class Menu:
 
         e = self.e
         p, w = e.person(uid), e.wallet(uid)
+        terms = e.ref_terms()
         amount = stars(w["balance"])
         url = f"https://t.me/{self.bot.username}?start={code}"
         if action == "invite":
             share = "https://t.me/share/url?" + urlencode({"url": url, "text": "Заходи в PopaGifts!"})
             send(
                 "🔗 <b>Рефералы · PopaGifts</b>\n\n"
-                f"За приглашённого друга — <b>{REF_BONUS // 100} ⭐</b>.\n"
-                "Друг должен впервые запустить бота по твоей ссылке и выполнить "
-                f"<b>{REQUIRED} заданий</b> спонсоров.\n\n"
+                f"За приглашённого друга — <b>{terms.reward}</b>.\n"
+                "Друг должен впервые запустить бота по твоей ссылке и "
+                f"<b>{terms.condition}</b>.\n\n"
                 f"🔗 Твоя ссылка\n{url}\n\n"
                 f"👥 Всего приглашено — {w['invited']}\n✅ Засчитано — {w['credited']}\n\n"
                 f"💰 Баланс — <b>{amount} ⭐</b>\n\n"
-                "⚠️ Награда начисляется один раз после проверки заданий.",
+                "⚠️ Награда за каждого друга начисляется один раз.",
                 [
                     [link_button("Поделиться", share)],
                     [{"text": "Скопировать ссылку", "copy_text": {"text": url}}],
@@ -896,8 +1036,11 @@ class Menu:
                 "Следующее задание откроется автоматически. Сначала идут задания PopaGifts, потом Flyer. "
                 "Пропущенные задания вернутся при новом входе. "
                 "Обязательные подписки для входа не входят в число заданий.\n\n"
-                f"<b>Как получить {REF_BONUS // 100} ⭐ за друга?</b>\nОткрой «Рефералы» и поделись ссылкой. "
-                f"Награда придёт после {REQUIRED} проверенных заданий нового участника.\n\n"
+                "<b>Как активировать чек?</b>\nОткрой ссылку чека и нажми «Запустить». "
+                "После проверки подписок звёзды попадут на баланс бота. Каждый чек доступен один раз, "
+                "пока есть свободные активации. Чеки не засчитываются как задания.\n\n"
+                f"<b>Как получить {terms.reward} за друга?</b>\nОткрой «Рефералы» и поделись ссылкой. "
+                f"Друг должен впервые запустить бота по этой ссылке и {terms.condition}.\n\n"
                 "<b>Почему баланс уменьшился, а выплаты нет?</b>\n"
                 "При подтверждении заявки сумма резервируется. Её статус виден в разделе «Вывод». "
                 "Администратор выполняет заявки вручную. При отказе звёзды вернутся на баланс.\n\n"
@@ -960,7 +1103,7 @@ class Menu:
                 extra = "\n\n<i>Для подбора заданий Flyer получает ID и язык. Настройки — /privacy.</i>"
             send(
                 f"<b>PopaGifts</b>\n\n🔗 Получи личную ссылку — жми «Рефералы».\n\n"
-                f"👥 Приглашай друзей — <b>{REF_BONUS // 100} ⭐</b> за каждого, кто выполнит {REQUIRED} заданий!{extra}",
+                f"👥 {terms.summary()}{extra}",
                 rows,
             )
 
@@ -1114,11 +1257,7 @@ class Menu:
                         f"Баланс {stars(e.wallet(uid)['balance'])} ⭐\n\n"
                     )
                     if inviter:
-                        self.bot.notify(
-                            inviter,
-                            f"🎉 Друг выполнил {REQUIRED} заданий. "
-                            f"Начислено {REF_BONUS // 100} ⭐ за приглашение.",
-                        )
+                        self.bot.notify_referral(inviter, uid)
                 job = e.next_job(uid, allow)
 
         # Пока есть задания владельца или сохранённые предложения, сеть не нужна.
@@ -1163,6 +1302,137 @@ class Menu:
 
 
 class Manager:
+    def gift_list(self, page, send):
+        items, arrows = page_of(self.bot.eco.gifts(), page, "mgr:gifts")
+        rows = [[button("➕ Создать чек", "mgr:gift_new", "success")]]
+        for item in items:
+            used, limit = item["used"], item["capacity"]
+            state = "🔴" if item["closed"] else "✅" if used >= limit else "🟢"
+            label = f"{state} №{item['id']} · {stars(item['cents'])} ⭐ · {used}/{limit}"
+            rows.append([button(label, f"mgr:gift:{item['id']}")])
+        send(
+            "🧾 <b>Чеки · PopaGifts</b>\n\n"
+            "Создай чек и поделись ссылкой. Каждый участник может получить награду "
+            "один раз после проверки подписок. Звёзды зачисляются на баланс в боте.\n\n"
+            "🟢 Активен · ✅ Разобран · 🔴 Закрыт",
+            rows + arrows + [[button("‹ Админ-панель", "admin")]],
+        )
+
+    def gift_card(self, key, send, action="gift"):
+        e = self.bot.eco
+        item = e.gift(key)
+        back = [[button("‹ Чеки", "mgr:gifts")]]
+        if not item:
+            send("Чек не найден.", back)
+            return
+        if action == "gift_stop":
+            send(
+                f"Закрыть чек №{key}? Никто больше не сможет получить звёзды по этой ссылке. "
+                "Уже начисленные награды сохранятся.",
+                [
+                    [
+                        button("Закрыть чек", f"mgr:gift_close:{key}", "danger"),
+                        button("Отмена", f"mgr:gift:{key}"),
+                    ]
+                ],
+            )
+            return
+        if action == "gift_close":
+            e.close_gift(key)
+            item = e.gift(key)
+        used, limit, cents = item["used"], item["capacity"], item["cents"]
+        state = "🔴 Закрыт" if item["closed"] else "✅ Разобран" if used >= limit else "🟢 Активен"
+        text = (
+            f"🧾 <b>Чек №{key}</b> · {state}\n\n"
+            f"На человека — <b>{stars(cents)} ⭐</b>\n"
+            f"Активаций — <b>{used} из {limit}</b>\n"
+            f"Начислено — {stars(used * cents)} ⭐\n"
+            f"Создал администратор <code>{item['creator']}</code>"
+        )
+        rows = []
+        if not item["closed"] and used < limit:
+            url = f"https://t.me/{self.bot.username}?start=gift_{item['code']}"
+            share = "https://t.me/share/url?" + urlencode(
+                {"url": url, "text": f"🧾 Чек на {stars(cents)} ⭐ на баланс PopaGifts"}
+            )
+            text += f"\n\nСсылка для раздачи\n<code>{url}</code>"
+            rows = [
+                [link_button("Поделиться", share)],
+                [{"text": "Скопировать ссылку", "copy_text": {"text": url}}],
+                [button("Обновить", f"mgr:gift:{key}"), button("Закрыть чек", f"mgr:gift_stop:{key}")],
+            ]
+        send(text, rows + back)
+
+    def gift_input(self, text, send):
+        cancel = [[button("Отмена", "mgr:gifts")]]
+        if self.step == "gift_amount":
+            cents = price(text)
+            self.start_step("gift_capacity", cents)
+            send(
+                f"Каждый получит <b>{stars(cents)} ⭐</b>. Сколько человек смогут активировать чек? "
+                "Введи 1 для одноразового чека.",
+                cancel,
+            )
+            return
+        capacity = quantity(text)
+        cents = self.draft
+        self.start_step("gift_review", (cents, capacity))
+        send(
+            "🧾 <b>Проверь условия раздачи</b>\n\n"
+            f"На человека — {stars(cents)} ⭐\nЛимит активаций — {capacity}\n"
+            f"Общая сумма раздачи — <b>{stars(cents * capacity)} ⭐</b>.\n\n"
+            "Бот начислит баллы при активации. С твоего баланса они не спишутся.",
+            [[button("Создать чек", "mgr:commit:" + self.nonce, "success")]] + cancel,
+        )
+
+    def referrals(self, send, notice=""):
+        terms = self.bot.eco.ref_terms()
+        send(
+            f"{notice}👥 <b>Рефералы</b>\n\n"
+            f"За одного друга — <b>{terms.reward}</b>\n"
+            f"Нужно заданий — <b>{terms.required}</b>\n\n"
+            "Считаются выполненные задания PopaGifts и Flyer. При значении 0 достаточно "
+            "войти в бот и пройти обязательные подписки, если они включены.\n\n"
+            "Новые условия действуют и для уже приглашённых друзей. "
+            "Выплаченные награды остаются без изменений.",
+            [
+                [button("💰 Награда за реферала", "mgr:ref_bonus")],
+                [button("📝 Количество заданий", "mgr:ref_required")],
+                [button("‹ Админ-панель", "admin")],
+            ],
+        )
+
+    def review_terms(self, text, send):
+        e = self.bot.eco
+        old = self.draft
+        if self.step == "ref_bonus":
+            new = replace(old, cents=price(text))
+        else:
+            new = replace(old, required=quantity(text, minimum=0))
+        count = e.ref_preview(old, new)
+        note = ""
+        if new.required < old.required:
+            note = (
+                f"\n\nДрузей, которые уже выполнили новые условия, — <b>{count}</b>. "
+                f"При сохранении сразу начислится <b>{stars(count * new.cents)} ⭐</b>."
+            )
+        self.start_step("ref_review", (old, new, count))
+        send(
+            "👥 <b>Проверь новые условия</b>\n\n"
+            f"Награда — {old.reward} → <b>{new.reward}</b>\n"
+            f"Заданий — {old.required} → <b>{new.required}</b>{note}",
+            [
+                [
+                    button(
+                        "Сохранить и начислить" if count else "Сохранить",
+                        "mgr:commit:" + self.nonce,
+                        "success",
+                    )
+                ],
+                [button("Отмена", "mgr:refs")],
+            ],
+        )
+
     def manager(self, action, msg, send):
         # Вызывается из Panel.handle только после сверки ADMIN_ID.
         e, f = self.bot.eco, self.bot.flyer
@@ -1180,7 +1450,23 @@ class Manager:
                     if action != f"mgr:commit:{self.nonce}":
                         send("Это подтверждение устарело.", root)
                         return
-                    if self.step == "job_review":
+                    if self.step == "gift_review":
+                        key = e.create_gift(self.actor, *self.draft)
+                        self.reset()
+                        self.gift_card(key, send)
+                    elif self.step == "ref_review":
+                        old, new, count = self.draft
+                        self.reset()
+                        try:
+                            e.set_ref_terms(old, new, count)
+                        except ValueError as err:
+                            self.referrals(send, "⚠️ " + escape(str(err)) + "\n\n")
+                            return
+                        note = "✅ Условия сохранены."
+                        if count:
+                            note += f" Начислено {stars(count * new.cents)} ⭐. Приглашений — {count}."
+                        self.referrals(send, note + "\n\n")
+                    elif self.step == "job_review":
                         ch, value = self.draft
                         fresh = self.inspect(ch.chat_id)
                         if not fresh.url:
@@ -1205,6 +1491,12 @@ class Manager:
                         send("Подтверждение устарело.", root)
                     return
                 text = msg.get("text", "").strip()
+                if self.step in ("gift_amount", "gift_capacity"):
+                    self.gift_input(text, send)
+                    return
+                if self.step in ("ref_bonus", "ref_required"):
+                    self.review_terms(text, send)
+                    return
                 if self.step == "job_channel":
                     origin = msg.get("forward_origin") or {}
                     if origin and origin.get("type") != "channel":
@@ -1268,7 +1560,30 @@ class Manager:
             return
 
         self.reset()
-        if action == "mgr:add":
+        if m := re.fullmatch(r"mgr:gifts(?::([0-9]{1,8}))?", action):
+            self.gift_list(int(m[1] or 0), send)
+        elif action == "mgr:gift_new":
+            self.start_step("gift_amount")
+            send(
+                "🧾 <b>Новый чек</b>\n\nСколько звёзд получит каждый участник? "
+                "Введи сумму, например 5 или 0,50.",
+                [[button("Отмена", "mgr:gifts")]],
+            )
+        elif m := re.fullmatch(r"mgr:(gift|gift_stop|gift_close):([0-9]{1,18})", action):
+            self.gift_card(int(m[2]), send, m[1])
+        elif action == "mgr:refs":
+            self.referrals(send)
+        elif action in ("mgr:ref_bonus", "mgr:ref_required"):
+            terms = e.ref_terms()
+            self.start_step(action[4:], terms)
+            prompt = (
+                f"Сейчас за друга начисляется {terms.reward}. Введи новую сумму в ⭐, например 10 или 7,50."
+                if action == "mgr:ref_bonus"
+                else f"Сейчас нужно заданий — {terms.required}. Введи целое число. "
+                "Укажи 0 для начисления сразу после проверки входа."
+            )
+            send(prompt, [[button("Отмена", "mgr:refs")]])
+        elif action == "mgr:add":
             self.start_step("job_channel")
             send(
                 "Добавь бота администратором канала спонсора. Пришли @ник, перешли пост или отправь "
@@ -1295,7 +1610,7 @@ class Manager:
                 e.set("flyer_on", int(action == "mgr:enable"))
             active = e.setting("flyer_on") == "1"
             setting = ("Включён" if active else "Отключён") if f.key else "Добавь FLYER_API_KEY в Railway"
-            rows = [[button("Изменить награду Flyer", "mgr:price")]]
+            rows = [[button("👥 Рефералы", "mgr:refs")], [button("Изменить награду Flyer", "mgr:price")]]
             if f.key:
                 rows += [
                     [
@@ -1309,7 +1624,7 @@ class Manager:
             send(
                 f"{status}<b>Flyer · Экономика</b>\n\n{setting}\n"
                 f"Награда за задание — {stars(int(e.setting('flyer_price')))} ⭐\n"
-                f"За друга — {REF_BONUS // 100} ⭐ после {REQUIRED} заданий.\n\n"
+                f"{e.ref_terms().summary()}\n\n"
                 "Награды являются внутренними баллами. Выплаты проводишь ты вручную.",
                 rows + root,
             )
@@ -1601,6 +1916,7 @@ class Panel(Manager):
                         button("📊 Экономика · Flyer", "mgr:flyer", "success"),
                         button("💰 Балансы", "mgr:user"),
                     ],
+                    [button("👥 Рефералы", "mgr:refs"), button("🧾 Чеки", "mgr:gifts")],
                     [button("👤 Инфо и бан", "mgr:user")],
                     [button("‹ В меню бота", "home")],
                 ],
@@ -1861,6 +2177,12 @@ class Bot:
     def subscribed(self, chat_id, uid):
         return member(self.api("getChatMember", chat_id=chat_id, user_id=uid))
 
+    def notify_referral(self, inviter, uid):
+        credited = self.eco.one(
+            "SELECT amount FROM ledger WHERE kind='ref' AND uid=? AND ref=?", (inviter, str(uid))
+        )
+        self.notify(inviter, f"🎉 Друг выполнил условия. За приглашение начислено {stars(credited[0])} ⭐.")
+
     def notify(self, uid, message, rows=None):
         try:
             self.screen(uid, None, message, rows or [])
@@ -1886,7 +2208,28 @@ class Bot:
                     raise
         self.api("sendMessage", **payload)
 
-    def check_tgrass(self, sender, mid, action):
+    def subscription_screen(self, uid, mid, text, rows, gift):
+        # Несколько открытых ссылок не мешают друг другу даже после перезапуска.
+        if gift:
+            for row in rows:
+                for key in row:
+                    data = key.get("callback_data", "")
+                    if data in ("check", "tgcheck") or data.startswith(("join:", "tgjoin:")):
+                        key["callback_data"] = data + ":gift_" + gift
+            text += "\n\n🧾 После проверки бот активирует твой чек."
+        self.screen(uid, mid, text, rows)
+
+    def claim(self, uid, mid, code):
+        try:
+            cents = self.eco.redeem_gift(uid, code)
+        except ValueError as exc:
+            text = "🧾 " + escape(str(exc))
+        else:
+            text = f"✅ <b>Чек активирован!</b>\nНа баланс зачислено <b>{stars(cents)} ⭐</b>."
+        text += f"\n\n💰 Баланс — {stars(self.eco.wallet(uid)['balance'])} ⭐"
+        self.screen(uid, mid, text, [[button("Профиль", "profile"), button("В меню", "home")]])
+
+    def check_tgrass(self, sender, mid, action, gift=None):
         uid = sender["id"]
         owner = uid in self.admins
         try:
@@ -1914,7 +2257,7 @@ class Bot:
             rows += arrows + [[button("Проверить", "tgcheck", "success")]]
         if owner:
             rows.append([button("🛠 Админ-панель", "admin")])
-        self.screen(uid, mid, text, rows)
+        self.subscription_screen(uid, mid, text, rows, gift)
         return False
 
     def handle(self, update):
@@ -1933,9 +2276,14 @@ class Bot:
             return
         owner = uid in self.admins
         panel = self.panel_for(uid) if owner else None
-        mid, payload = None, ""
+        mid, payload, gift = None, "", None
         if query:
             action = query.get("data") or "home"
+            continuation = re.fullmatch(
+                rf"(check|tgcheck|(?:join|tgjoin):[0-9]{{1,8}}):gift_({GIFT_CODE})", action
+            )
+            if continuation:
+                action, gift = continuation.groups()
             mid = msg.get("message_id")
             try:
                 args = {"text": "Проверяю подписки…"} if action in ("check", "tgcheck") else {}
@@ -1977,6 +2325,8 @@ class Bot:
                 return
             if command == "/start" and len(words) == 2:
                 payload = words[1]
+                if match := re.fullmatch(rf"gift_({GIFT_CODE})", payload):
+                    gift, payload = match[1], ""
 
         if action == "id":
             self.screen(
@@ -2045,11 +2395,17 @@ class Bot:
             rows += [[button("Проверить", "check", "success")]]
             if owner:
                 rows.append([button("🛠 Админ-панель", "admin")])
-            self.screen(uid, mid, text, rows)
+            self.subscription_screen(uid, mid, text, rows, gift)
             return
-        if self.tgrass_active and not self.check_tgrass(sender, mid, action):
+        if self.tgrass_active and not self.check_tgrass(sender, mid, action, gift):
             return
         self.db.verify(uid)
+        inviter = self.eco.reward_at_entry(uid)
+        if inviter:
+            self.notify_referral(inviter, uid)
+        if gift:
+            self.claim(uid, mid, gift)
+            return
         self.menu.handle(uid, mid, action, sender, code)
 
 

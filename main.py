@@ -10,9 +10,13 @@
    При нескольких администраторах заявка закрепляется за первым открывшим её.
    Если перевод не начат, её можно вернуть в очередь кнопкой «Освободить».
 4. Для дополнительных заданий задай FLYER_API_KEY. Не записывай ключи в этот файл.
+   Для обязательных подписок Tgrass укажи TGRASS_API_KEY из @tgrassbot.
+   Ключ включит проверку при первом подключении. Переключатель и тест доступны
+   в /admin → Каналы ОП → Tgrass. Выбор сохраняется между перезапусками.
 5. В Telegram открой /admin. В «Каналы ОП» настраивается вход, в «Задания» —
    оплачиваемые подписки. Для своих каналов дай боту права администратора.
-   Без активных каналов ОП вход свободный. В разделе заработка сначала открываются
+   Сначала бот проверяет твои каналы, затем спонсоров Tgrass. Если оба вида ОП
+   выключены, вход свободный. В разделе заработка сначала открываются
    свои задания в порядке добавления, затем задания Flyer. Успешная проверка ведёт
    к следующей карточке. Пропущенные задания вернутся при новом входе в раздел.
    В /privacy можно отключить Flyer. Ранее выбранный отказ сохраняется.
@@ -36,6 +40,7 @@
 https://core.telegram.org/bots/api
 https://api.flyerhubs.com/redoc
 https://pypi.org/project/flyerapi/1.3.3/
+https://tgrass.space/integration
 """
 
 import html
@@ -351,7 +356,7 @@ class Economy:
         self.db.executescript("""
             CREATE TABLE IF NOT EXISTS settings(
               k TEXT PRIMARY KEY, v TEXT NOT NULL);
-            INSERT OR IGNORE INTO settings VALUES ('flyer_price','100'), ('flyer_on','1');
+            INSERT OR IGNORE INTO settings VALUES ('flyer_price','100'), ('flyer_on','1'), ('tgrass_on','1');
             CREATE TABLE IF NOT EXISTS people(
               uid INTEGER PRIMARY KEY REFERENCES users(id), username TEXT NOT NULL DEFAULT '',
               hidden INTEGER NOT NULL DEFAULT 0, flyer_consent INTEGER NOT NULL DEFAULT -1,
@@ -657,7 +662,19 @@ class Economy:
             return self.payout(key)
 
 
-# Flyer. Поля API совместимы с flyerapi 1.3.3, внешний пакет не нужен.
+# Внешние сервисы. Ссылки проверяются до отправки кнопок в Telegram.
+
+
+def safe_link(link):
+    if not isinstance(link, str) or not 8 < len(link) <= 1200:
+        return False
+    if any(c.isspace() or ord(c) < 32 or c == "\x7f" for c in link):
+        return False
+    try:
+        parts = urlsplit(link)
+        return bool(parts.scheme == "https" and parts.hostname and "@" not in parts.netloc)
+    except ValueError:
+        return False
 
 
 class FlyerUnavailable(Exception):
@@ -695,18 +712,6 @@ class Flyer:
         finally:
             conn.close()
 
-    @staticmethod
-    def safe_link(link):
-        if not isinstance(link, str) or not 8 < len(link) <= 1200 or any(c.isspace() for c in link):
-            return False
-        try:
-            parts = urlsplit(link)
-            return bool(
-                parts.scheme == "https" and parts.hostname and not parts.username and not parts.password
-            )
-        except ValueError:
-            return False
-
     def offers(self, uid, lang):
         items = self.request("get_tasks", user_id=uid, language_code=lang or "ru", limit=5).get("result")
         if not isinstance(items, list):
@@ -721,7 +726,7 @@ class Flyer:
             if (
                 not isinstance(links, list)
                 or not 1 <= len(links) <= 6
-                or not all(map(self.safe_link, links))
+                or not all(map(safe_link, links))
             ):
                 continue
             action = str(t.get("task", ""))
@@ -737,6 +742,76 @@ class Flyer:
         if not isinstance(result, str):
             raise FlyerUnavailable()
         return result.strip().lower()
+
+
+# Обязательные подписки Tgrass не создают оплачиваемых заданий.
+
+
+class TgrassUnavailable(Exception):
+    """Сообщение для администратора без ключа и содержимого ответа сервиса."""
+
+
+class Tgrass:
+    ACTIONS: ClassVar = {
+        "bot": "Запустить бота",
+        "channel": "Подписаться",
+        "folder": "Открыть папку",
+        "resource": "Перейти",
+    }
+
+    def __init__(self, key):
+        self.key = key
+
+    def request(self, sender):
+        if not self.key or self.key == os.getenv("BOT_TOKEN", "").strip():
+            raise TgrassUnavailable("Проверь TGRASS_API_KEY. Нужен ключ из @tgrassbot.")
+        body = {
+            "tg_user_id": sender["id"],
+            "is_premium": sender.get("is_premium") is True,
+            "lang": sender.get("language_code") or "ru",
+        }
+        conn = HTTPSConnection("tgrass.space", timeout=5)
+        try:
+            conn.request(
+                "POST",
+                "/offers",
+                body=json.dumps(body).encode(),
+                headers={"Auth": self.key, "Content-Type": "application/json"},
+            )
+            response = conn.getresponse()
+            if response.status in (401, 403):
+                raise TgrassUnavailable("Tgrass отклонил ключ. Проверь TGRASS_API_KEY в Railway.")
+            if response.status != 200:
+                raise TgrassUnavailable(f"Tgrass вернул ошибку HTTP {response.status}.")
+            return json.loads(response.read(1_000_000))
+        except (OSError, HTTPException, ValueError, RecursionError):
+            raise TgrassUnavailable("Не удалось получить ответ Tgrass. Попробуй позже.") from None
+        finally:
+            conn.close()
+
+    def pending(self, sender):
+        data = self.request(sender)
+        if not isinstance(data, dict) or data.get("error"):
+            raise TgrassUnavailable("Ошибка ответа Tgrass. Проверь подключение и ключ.")
+        status = data.get("status")
+        if status in ("ok", "no_offers"):
+            return []
+        if status != "not_ok" or not isinstance(data.get("offers"), list):
+            raise TgrassUnavailable("Не удалось определить статус подписок Tgrass.")
+        links = {}
+        for item in data["offers"]:
+            if not isinstance(item, dict) or item.get("subscribed") is True:
+                continue
+            url = item.get("link")
+            if not safe_link(url) or url in links:
+                continue
+            action = self.ACTIONS.get(str(item.get("type")), "Открыть")
+            name = item.get("name")
+            title = " ".join(name.split())[:40] if isinstance(name, str) else ""
+            links[url] = action + (" · " + title if title else f" №{len(links) + 1}")
+        if not links:
+            raise TgrassUnavailable("Tgrass требует подписку, но не вернул доступных ссылок.")
+        return [(label, url) for url, label in links.items()]
 
 
 # Пользовательские экраны PopaGifts.
@@ -852,11 +927,17 @@ class Menu:
                         )
                     ]
                 )
+            notice = ""
+            if self.bot.tgrass_active:
+                notice = (
+                    "\n\nДля проверки обязательных подписок Tgrass получает твой Telegram ID, "
+                    "код языка и статус Telegram Premium."
+                )
             send(
                 "<b>Приватность</b>\n\nДля учёта заданий, рефералов и заявок бот сохраняет Telegram ID, "
                 "@ник, историю действий и баланс. В топе можно скрыть ник. "
                 "При загрузке заданий Flyer получает твой Telegram ID и код языка "
-                "для подбора заданий. Выполнения проверяются по выданному сервисом коду.",
+                "для подбора заданий. Выполнения проверяются по выданному сервисом коду." + notice,
                 rows + BACK,
             )
         elif action == "withdraw" or action == "history" or action.startswith(("cash:", "sendcash:")):
@@ -1450,7 +1531,40 @@ class Panel(Manager):
     def inspect(self, ref):
         return inspect_channel(self.bot.api, self.bot.bot_id, ref)
 
-    def handle(self, uid, mid, action, msg):
+    def tgrass_settings(self, send, action, sender, back):
+        service = self.bot.tgrass
+        rows = []
+        if not service.key:
+            info = (
+                "⚪ Ключ пока не задан.\n\nПолучи ключ для своего бота в @tgrassbot. "
+                "В Railway открой Variables сервиса бота и добавь <code>TGRASS_API_KEY</code>. "
+                "Примени изменения через Deploy. Ключ в чат отправлять не нужно."
+            )
+        else:
+            if action in ("op:tg_on", "op:tg_off"):
+                self.bot.eco.set("tgrass_on", int(action == "op:tg_on"))
+            active = self.bot.tgrass_active
+            info = "🟢 Проверка включена." if active else "⚪ Проверка выключена."
+            info += (
+                "\n\nСначала проверяются твои каналы, затем спонсоры Tgrass. "
+                "За обязательные подписки звёзды не начисляются.\n\n"
+                "«Проверить подключение» запросит список спонсоров для твоего аккаунта."
+            )
+            if action == "op:tg_test":
+                try:
+                    pending = service.pending(sender)
+                    info += f"\n\n✅ Tgrass ответил. Осталось выполнить — {len(pending)}."
+                except TgrassUnavailable as exc:
+                    info += "\n\n⚠️ " + escape(str(exc))
+            rows.append([button("Проверить подключение", "op:tg_test")])
+            if active:
+                rows.append([button("Выключить Tgrass", "op:tg_off", "danger")])
+            else:
+                rows.append([button("Включить Tgrass", "op:tg_on", "success")])
+        rows += [[link_button("Открыть @tgrassbot", "https://t.me/tgrassbot")], back]
+        send("🌱 <b>Tgrass · Обязательные подписки</b>\n\n" + info, rows)
+
+    def handle(self, uid, mid, action, msg, sender=None):
         def send(text, rows):
             self.bot.screen(uid, mid, text, rows)
 
@@ -1468,13 +1582,11 @@ class Panel(Manager):
             self.reset()
             channels = self.store.listing()
             on = sum(ch.enabled for ch in channels)
-            details = (
-                f"Обязательных каналов — <b>{on}</b> из {len(channels)}."
-                if on
-                else (
-                    "Сейчас вход свободный. Чтобы включить проверку, добавь канал или включи его в списке."
-                )
-            )
+            details = f"Обязательных каналов — <b>{on}</b> из {len(channels)}."
+            if self.bot.tgrass_active:
+                details += "\n🟢 Обязательные подписки Tgrass включены."
+            elif not on:
+                details = "Сейчас вход свободный. Добавь канал или подключи Tgrass в разделе «Каналы ОП»."
             o = self.bot.eco.overview()
             total_jobs = sum(j["enabled"] for j in self.bot.eco.manual())
             send(
@@ -1578,6 +1690,9 @@ class Panel(Manager):
             return
 
         self.reset()
+        if action in ("op:tgrass", "op:tg_on", "op:tg_off", "op:tg_test"):
+            self.tgrass_settings(send, action, sender or {"id": uid}, back)
+            return
         if action == "op:list" or re.fullmatch(r"op:list:[0-9]{1,8}", action):
             page = 0 if action == "op:list" else int(action.rsplit(":", 1)[1])
             channels = self.store.listing()
@@ -1589,9 +1704,15 @@ class Panel(Manager):
                 if channels
                 else "Здесь появятся обязательные подписки."
             )
-            if not on:
-                body += "\n\nПока все каналы выключены или список пуст, вход свободный."
-            rows = [[button("➕ Добавить канал", "op:add", "success")]]
+            active = self.bot.tgrass_active
+            if active:
+                body += "\n\nПосле твоих каналов бот проверяет подписки Tgrass."
+            elif not on:
+                body += "\n\nСейчас вход свободный."
+            rows = [
+                [button("➕ Добавить канал", "op:add", "success")],
+                [button(("🟢 " if active else "⚪ ") + "Tgrass", "op:tgrass")],
+            ]
             rows += [
                 [button(("🟢 " if ch.enabled else "⚪ ") + ch.title[:40], f"op:show:{ch.key}")]
                 for ch in subset
@@ -1623,7 +1744,7 @@ class Panel(Manager):
             self.store.remove(key)
             send(
                 "Канал удалён из списка ОП."
-                + ("" if self.store.listing(True) else " Теперь вход свободный."),
+                + ("" if self.store.listing(True) or self.bot.tgrass_active else " Теперь вход свободный."),
                 [back],
             )
             return
@@ -1631,7 +1752,7 @@ class Panel(Manager):
         if task == "off":
             ch = replace(ch, enabled=False)
             self.store.save(ch)
-            if not self.store.listing(True):
+            if not self.store.listing(True) and not self.bot.tgrass_active:
                 info = "Теперь вход свободный.\n\n"
         if task in ("on", "test"):
             try:
@@ -1711,6 +1832,7 @@ class Bot:
         self.channels = Channels(db.db)
         self.eco = Economy(db.db)
         self.flyer = Flyer(os.getenv("FLYER_API_KEY", "").strip())
+        self.tgrass = Tgrass(os.getenv("TGRASS_API_KEY", "").strip())
         self.additional = tuple(additional)
         self.panels = {}
         with self.db.db:
@@ -1722,6 +1844,10 @@ class Bot:
     @property
     def admins(self):
         return tuple(dict.fromkeys(x for x in (self.admin_id, *self.additional) if x))
+
+    @property
+    def tgrass_active(self):
+        return bool(self.tgrass.key and self.eco.setting("tgrass_on") == "1")
 
     @property
     def panel(self):
@@ -1760,6 +1886,37 @@ class Bot:
                     raise
         self.api("sendMessage", **payload)
 
+    def check_tgrass(self, sender, mid, action):
+        uid = sender["id"]
+        owner = uid in self.admins
+        try:
+            pending = self.tgrass.pending(sender)
+        except TgrassUnavailable as exc:
+            log.warning("Проверка ОП недоступна. %s", exc)
+            text = "⚠️ Сейчас не удаётся проверить подписки. Попробуй ещё раз чуть позже."
+            rows = [[button("Проверить ещё раз", "tgcheck", "success")]]
+            if owner:
+                text += "\n\n" + escape(str(exc))
+                rows.append([button("Настройки Tgrass", "op:tgrass")])
+        else:
+            if not pending:
+                return True
+            match = re.fullmatch(r"tgjoin:([0-9]{1,8})", action)
+            subset, arrows = page_of(pending, int(match[1]) if match else 0, "tgjoin")
+            text = (
+                "⚠️ <b>Обязательные подписки · PopaGifts</b>\n\n"
+                "Выполни действия по кнопкам ниже и нажми «Проверить» ✅"
+            )
+            if action == "tgcheck":
+                text += "\n\nПока подтверждены не все подписки."
+            text += f"\nОсталось — <b>{len(pending)}</b>."
+            rows = [[dict(link_button(label, url), style="primary")] for label, url in subset]
+            rows += arrows + [[button("Проверить", "tgcheck", "success")]]
+        if owner:
+            rows.append([button("🛠 Админ-панель", "admin")])
+        self.screen(uid, mid, text, rows)
+        return False
+
     def handle(self, update):
         query = update.get("callback_query")
         msg = (query or update).get("message") or {}
@@ -1781,7 +1938,7 @@ class Bot:
             action = query.get("data") or "home"
             mid = msg.get("message_id")
             try:
-                args = {"text": "Проверяю подписки…"} if action == "check" else {}
+                args = {"text": "Проверяю подписки…"} if action in ("check", "tgcheck") else {}
                 if action.startswith("done:"):
                     args = {"text": "Проверяю задание…"}
                 self.api("answerCallbackQuery", callback_query_id=query["id"], **args)
@@ -1843,7 +2000,7 @@ class Bot:
                     [[button("‹ В меню", "home")]],
                 )
                 return
-            panel.handle(uid, mid, action, msg)
+            panel.handle(uid, mid, action, msg, sender)
             return
         if owner:
             panel.reset()
@@ -1889,6 +2046,8 @@ class Bot:
             if owner:
                 rows.append([button("🛠 Админ-панель", "admin")])
             self.screen(uid, mid, text, rows)
+            return
+        if self.tgrass_active and not self.check_tgrass(sender, mid, action):
             return
         self.db.verify(uid)
         self.menu.handle(uid, mid, action, sender, code)

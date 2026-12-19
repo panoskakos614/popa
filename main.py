@@ -1,0 +1,1896 @@
+"""PopaGifts — Telegram-бот. Python 3.10+ без внешних пакетов.
+
+Запуск
+1. Положи main.py в корень репозитория. Команда запуска — python main.py.
+2. В Railway добавь Volume с путём /data. Для одного бота нужна одна копия сервиса.
+3. Укажи BOT_TOKEN из BotFather и свой числовой ADMIN_ID в переменных окружения.
+   Если не знаешь ID, запусти только с токеном, напиши /id и задай ADMIN_ID.
+4. Для дополнительных заданий задай FLYER_API_KEY. Не записывай ключи в этот файл.
+5. В Telegram открой /admin. В «Каналы ОП» настраивается вход, в «Задания» —
+   оплачиваемые подписки. Для своих каналов дай боту права администратора.
+   Без активных каналов ОП вход свободный. Задания Flyer работают отдельно.
+   Первоначальная цена Flyer — 1.00 балла, её можно менять в «Экономика · Flyer».
+6. Название аккаунта и @ник настраиваются в BotFather. Реферальные ссылки
+   формируются по реальному нику бота. Старые ссылки этого бота продолжают работать.
+
+Баллы ⭐ ведутся внутри PopaGifts. Пригласивший получает 12 баллов за нового
+пользователя после 5 проверенных заданий. Суммы от администратора не считаются
+заработком. Баланс резервируется только после подтверждения заявки пользователем.
+Выплаты и Premium администратор отправляет самостоятельно, затем отмечает заявку
+в /admin → Выводы. Отказ возвращает резерв. Реальных переводов код не выполняет.
+
+Команды пользователей — /start, /tasks, /invite, /profile, /withdraw, /top,
+/help, /privacy и /id. Администратору доступны /admin, /stats и /cancel.
+База SQLite хранится на Volume, локально — в data. Не публикуй файл базы.
+Периоды рейтингов — календарный день и неделя с понедельника по Киеву.
+Если в системе отсутствует база часовых поясов, используется UTC.
+
+Документация
+https://core.telegram.org/bots/api
+https://api.flyerhubs.com/redoc
+https://pypi.org/project/flyerapi/1.3.3/
+"""
+
+import html
+import json
+import logging
+import os
+import re
+import secrets
+import sqlite3
+import time
+from dataclasses import dataclass, replace
+from datetime import datetime, timedelta, timezone
+from html import escape
+from http.client import HTTPException, HTTPSConnection
+from pathlib import Path
+from typing import ClassVar
+from urllib.parse import urlencode, urlsplit
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+log = logging.getLogger("PopaGifts")
+
+# Небольшой клиент Telegram Bot API. Адрес с токеном не попадает в журнал.
+
+
+class ApiError(Exception):
+    def __init__(self, method, code, retry_after=0, *, unchanged=False):
+        self.method = method
+        self.code = code
+        self.retry_after = retry_after
+        self.unchanged = unchanged
+        super().__init__(f"Telegram API {method}, код {code}")
+
+
+class Telegram:
+    def __init__(self, token):
+        if not re.fullmatch(r"[0-9]+:[a-zA-Z0-9_-]+", token):
+            raise ValueError("Укажи BOT_TOKEN из @BotFather в Variables. Вставь его без кавычек.")
+        self.token = token
+        self.session = HTTPSConnection("api.telegram.org", timeout=12)
+        self.polling = HTTPSConnection("api.telegram.org", timeout=45)
+
+    def __call__(self, method, **params):
+        conn = self.polling if method == "getUpdates" else self.session
+        for attempt in range(2):
+            try:
+                conn.request(
+                    "POST",
+                    f"/bot{self.token}/{method}",
+                    body=json.dumps(params).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                )
+                response = conn.getresponse()
+                raw = response.read()
+                data = json.loads(raw)
+                if data.get("ok"):
+                    return data["result"]
+                raise ApiError(
+                    method,
+                    data.get("error_code", response.status),
+                    data.get("parameters", {}).get("retry_after", 0),
+                    unchanged="message is not modified" in data.get("description", ""),
+                )
+            except (OSError, HTTPException, ValueError):
+                conn.close()
+                if attempt or method == "sendMessage":
+                    raise ApiError(method, 0) from None
+
+
+# Кнопки и постраничные списки Telegram.
+
+
+def button(label, action, style=None):
+    result = {"text": label, "callback_data": action}
+    if style:
+        result["style"] = style
+    return result
+
+
+def link_button(label, url):
+    return {"text": label, "url": url}
+
+
+def page_of(items, page, action, size=6):
+    last = max(0, (len(items) - 1) // size)
+    page = min(max(page, 0), last)
+    arrows = []
+    if page:
+        arrows.append(button("‹ Назад", f"{action}:{page - 1}"))
+    if page < last:
+        arrows.append(button("Далее ›", f"{action}:{page + 1}"))
+    return items[page * size : (page + 1) * size], [arrows] if arrows else []
+
+
+# Учёт приглашений. Один аккаунт Telegram занимает одну строку в базе.
+
+
+class Referrals:
+    def __init__(self, path: Path | str):
+        self.db = sqlite3.connect(path, timeout=10)
+        self.db.executescript("""
+            PRAGMA foreign_keys = ON;
+            CREATE TABLE IF NOT EXISTS users (
+                id INTEGER PRIMARY KEY,
+                code TEXT NOT NULL UNIQUE,
+                invited_by INTEGER REFERENCES users(id),
+                joined_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                verified_at TEXT,
+                CHECK (invited_by IS NULL OR invited_by <> id)
+            );
+            CREATE INDEX IF NOT EXISTS by_inviter ON users(invited_by, verified_at);
+        """)
+
+    def register(self, uid: int, payload: str = "") -> str:
+        """Привязываем только первый вход и только к уже проверенному участнику."""
+        with self.db:
+            self.db.execute(
+                """
+                INSERT INTO users(id, code, invited_by)
+                VALUES (?, ?, (SELECT id FROM users WHERE code = ? AND id <> ?
+                               AND verified_at IS NOT NULL))
+                ON CONFLICT(id) DO NOTHING
+            """,
+                (uid, secrets.token_urlsafe(12), payload, uid),
+            )
+            return self.db.execute("SELECT code FROM users WHERE id = ?", (uid,)).fetchone()[0]
+
+    def verify(self, uid: int):
+        with self.db:
+            self.db.execute(
+                """
+                UPDATE users SET verified_at = CURRENT_TIMESTAMP
+                WHERE id = ? AND verified_at IS NULL
+            """,
+                (uid,),
+            )
+
+    def counts(self, uid: int) -> tuple[int, int]:
+        total, confirmed = self.db.execute(
+            """
+            SELECT COUNT(*), COUNT(verified_at) FROM users WHERE invited_by = ?
+        """,
+            (uid,),
+        ).fetchone()
+        return confirmed, total - confirmed
+
+    def totals(self) -> tuple[int, int, int]:
+        return self.db.execute("""
+            SELECT COUNT(*), COUNT(verified_at),
+                   COUNT(CASE WHEN verified_at IS NOT NULL THEN invited_by END)
+            FROM users
+        """).fetchone()
+
+    def close(self):
+        self.db.close()
+
+
+# Каналы ОП. Проверки выполняются по стабильному числовому ID.
+
+
+@dataclass(frozen=True)
+class Channel:
+    chat_id: int
+    title: str
+    url: str
+    enabled: bool = True
+    key: int | None = None
+
+
+def channel_ref(raw):
+    value = raw.strip().rstrip("/")
+    post = re.fullmatch(r"(?:https://)?t\.me/c/([0-9]{1,12})/[0-9]+(?:/[0-9]+)?(?:[?].*)?", value)
+    if post:
+        value = str(-1_000_000_000_000 - int(post.group(1)))
+    if re.fullmatch(r"-[0-9]{13}", value) and -1_997_852_516_352 <= int(value) < -1_000_000_000_000:
+        return int(value)
+    public = re.fullmatch(r"(?:@|https?://t\.me/|t\.me/)?([a-zA-Z][a-zA-Z0-9_]{0,31})(?:/[0-9]+)?", value)
+    if public:
+        return "@" + public.group(1)
+    raise ValueError(
+        "Пришли @ник, пересланный пост из канала, ссылку на пост или числовой ID. "
+        "По одной ссылке-приглашению определить канал нельзя."
+    )
+
+
+def private_link(value):
+    match = re.fullmatch(r"(?:https://)?t\.me/((?:\+|joinchat/)[a-zA-Z0-9_-]+)/?", value.strip())
+    if not match:
+        raise ValueError("Нужна ссылка для вступления вида https://t.me/+… из настроек этого канала.")
+    return "https://t.me/" + match.group(1)
+
+
+def inspect_channel(api, bot_id, ref):
+    try:
+        chat = api("getChat", chat_id=ref)
+        if chat["type"] != "channel":
+            raise ValueError("Это не канал. Выбери канал и добавь туда бота администратором.")
+        own = api("getChatMember", chat_id=chat["id"], user_id=bot_id)
+    except ApiError as exc:
+        if exc.code in (401, 429):
+            raise
+        raise ValueError(
+            "Не удалось проверить канал. Проверь адрес и права бота, затем повтори попытку."
+        ) from None
+    if own.get("status") != "administrator":
+        raise ValueError("Сначала сделай бота администратором этого канала. Затем попробуй ещё раз.")
+    url = f"https://t.me/{chat['username']}" if chat.get("username") else ""
+    return Channel(chat["id"], chat["title"], url)
+
+
+class Channels:
+    def __init__(self, db: sqlite3.Connection):
+        self.db = db
+        db.executescript("""
+            CREATE TABLE IF NOT EXISTS channels(
+                key INTEGER PRIMARY KEY AUTOINCREMENT,
+                chat_id INTEGER NOT NULL UNIQUE,
+                title TEXT NOT NULL,
+                url TEXT NOT NULL,
+                enabled INTEGER NOT NULL CHECK (enabled IN (0, 1))
+            );
+            CREATE TABLE IF NOT EXISTS migrations(name TEXT PRIMARY KEY);
+        """)
+
+    def listing(self, active=False):
+        where = " WHERE enabled=1" if active else ""
+        return [
+            Channel(*row)
+            for row in self.db.execute(
+                "SELECT chat_id,title,url,enabled,key FROM channels" + where + " ORDER BY key"
+            )
+        ]
+
+    def get(self, key):
+        row = self.db.execute(
+            "SELECT chat_id,title,url,enabled,key FROM channels WHERE key=?", (key,)
+        ).fetchone()
+        return Channel(*row) if row else None
+
+    def _upsert(self, ch):
+        if not ch.url:
+            raise ValueError("У канала нет ссылки для вступления.")
+        self.db.execute(
+            """
+            INSERT INTO channels(chat_id,title,url,enabled) VALUES(?,?,?,?)
+            ON CONFLICT(chat_id) DO UPDATE SET title=excluded.title,url=excluded.url,enabled=excluded.enabled
+            """,
+            (ch.chat_id, ch.title, ch.url, int(ch.enabled)),
+        )
+        return self.db.execute("SELECT key FROM channels WHERE chat_id=?", (ch.chat_id,)).fetchone()[0]
+
+    def save(self, ch):
+        with self.db:
+            return self._upsert(ch)
+
+    def remove(self, key):
+        with self.db:
+            self.db.execute("DELETE FROM channels WHERE key=?", (key,))
+
+    def import_previous(self, api, bot_id, old_value, old_url):
+        # Старый CHANNEL_ID читается один раз. Удалённые в панели каналы не возвращаются.
+        if self.db.execute("SELECT 1 FROM migrations WHERE name='channel_v1'").fetchone():
+            return
+        with self.db:
+            if old_value.strip() and not self.listing():
+                channel = inspect_channel(api, bot_id, channel_ref(old_value))
+                if not channel.url:
+                    channel = replace(channel, url=private_link(old_url))
+                self._upsert(channel)
+            self.db.execute("INSERT INTO migrations VALUES ('channel_v1')")
+
+
+# Учёт PopaGifts. Все суммы хранятся в сотых долях внутренней звезды.
+
+try:
+    KYIV = ZoneInfo("Europe/Kyiv")
+except ZoneInfoNotFoundError:
+    KYIV = timezone.utc
+REF_BONUS = 1200
+REQUIRED = 5
+PAYOUTS = (15, 25, 50, 100)
+PREMIUM = 350
+OPTIONS = PAYOUTS + (PREMIUM,)
+
+
+def stars(n):
+    return ("-" if n < 0 else "") + f"{abs(n) // 100}.{abs(n) % 100:02d}"
+
+
+def price(text, signed=False):
+    text = text.strip().replace(",", ".")
+    if not re.fullmatch(("[+-]?" if signed else "") + r"[0-9]{1,6}(?:\.[0-9]{1,2})?", text):
+        raise ValueError("Введи сумму цифрами, например 1 или 0.50.")
+    a, _, b = text.lstrip("+-").partition(".")
+    v = int(a) * 100 + int(b.ljust(2, "0"))
+    if not v:
+        raise ValueError("Сумма не может быть нулевой.")
+    return -v if text.startswith("-") else v
+
+
+def beginning(period, now=None):
+    if period == "all":
+        return "0001-01-01"
+    now = now or datetime.now(KYIV)
+    local = now.astimezone(KYIV).replace(hour=0, minute=0, second=0, microsecond=0)
+    if period == "week":
+        local -= timedelta(days=local.weekday())
+    return local.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+
+
+class Economy:
+    def __init__(self, connection):
+        self.db = connection
+        self.db.executescript("""
+            CREATE TABLE IF NOT EXISTS settings(
+              k TEXT PRIMARY KEY, v TEXT NOT NULL);
+            INSERT OR IGNORE INTO settings VALUES ('flyer_price','100'), ('flyer_on','1');
+            CREATE TABLE IF NOT EXISTS people(
+              uid INTEGER PRIMARY KEY REFERENCES users(id), username TEXT NOT NULL DEFAULT '',
+              hidden INTEGER NOT NULL DEFAULT 0, flyer_consent INTEGER NOT NULL DEFAULT -1,
+              banned INTEGER NOT NULL DEFAULT 0);
+            INSERT OR IGNORE INTO people(uid) SELECT id FROM users;
+            CREATE TABLE IF NOT EXISTS jobs(
+              id INTEGER PRIMARY KEY AUTOINCREMENT, src TEXT NOT NULL, owner INTEGER NOT NULL,
+              resource TEXT NOT NULL, title TEXT NOT NULL, links TEXT NOT NULL, signature TEXT,
+              cents INTEGER NOT NULL CHECK(cents>0), enabled INTEGER NOT NULL DEFAULT 1,
+              updated TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, UNIQUE(src,owner,resource));
+            CREATE UNIQUE INDEX IF NOT EXISTS signature_once ON jobs(signature) WHERE signature IS NOT NULL;
+            CREATE INDEX IF NOT EXISTS offers ON jobs(owner,enabled,src);
+            CREATE TABLE IF NOT EXISTS ledger(
+              id INTEGER PRIMARY KEY AUTOINCREMENT, uid INTEGER NOT NULL REFERENCES users(id),
+              kind TEXT NOT NULL, ref TEXT NOT NULL, amount INTEGER NOT NULL CHECK(amount<>0),
+              created TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, UNIQUE(uid,kind,ref));
+            CREATE UNIQUE INDEX IF NOT EXISTS referral_once ON ledger(ref) WHERE kind='ref';
+            CREATE INDEX IF NOT EXISTS activity ON ledger(kind,created,uid);
+            CREATE TABLE IF NOT EXISTS payouts(
+              id INTEGER PRIMARY KEY AUTOINCREMENT, uid INTEGER NOT NULL REFERENCES users(id),
+              username TEXT NOT NULL, cents INTEGER NOT NULL CHECK(cents>0),
+              ticket TEXT NOT NULL UNIQUE, state TEXT NOT NULL DEFAULT 'draft',
+              created TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, resolved TEXT);
+            CREATE UNIQUE INDEX IF NOT EXISTS one_pending ON payouts(uid) WHERE state='pending';
+            CREATE INDEX IF NOT EXISTS recent_requests ON payouts(uid,id);
+        """)
+        with self.db:
+            self.db.execute(
+                "INSERT OR IGNORE INTO settings VALUES ('start',?)",
+                (datetime.now(KYIV).date().isoformat(),),
+            )
+
+    def rows(self, sql, params=()):
+        cur = self.db.cursor()
+        cur.row_factory = sqlite3.Row
+        return cur.execute(sql, params)
+
+    def one(self, sql, params=()):
+        return self.rows(sql, params).fetchone()
+
+    def setting(self, key):
+        return self.one("SELECT v FROM settings WHERE k=?", (key,))[0]
+
+    def set(self, key, value):
+        with self.db:
+            self.db.execute("UPDATE settings SET v=? WHERE k=?", (str(value), key))
+
+    def seen(self, uid, username):
+        with self.db:
+            self.db.execute(
+                """INSERT INTO people(uid,username) VALUES(?,?)
+                ON CONFLICT(uid) DO UPDATE SET username=excluded.username
+                WHERE username<>excluded.username""",
+                (uid, username or ""),
+            )
+        return self.person(uid)
+
+    def person(self, uid):
+        return self.one("SELECT * FROM people WHERE uid=?", (uid,))
+
+    def flag(self, uid, col, value):
+        if col not in ("hidden", "flyer_consent", "banned"):
+            raise ValueError("Неизвестная настройка.")
+        with self.db:
+            self.db.execute(f"UPDATE people SET {col}=? WHERE uid=?", (int(value), uid))
+
+    def wallet(self, uid):
+        return self.one(
+            """SELECT COALESCE(SUM(amount),0) AS balance,
+           COALESCE(SUM(CASE WHEN kind IN ('task','ref') THEN amount ELSE 0 END),0) AS earned,
+           COUNT(CASE WHEN kind='task' THEN 1 END) AS done,
+           COUNT(CASE WHEN kind='ref' THEN 1 END) AS credited,
+           (SELECT COUNT(*) FROM users WHERE invited_by=?) AS invited
+           FROM ledger WHERE uid=?""",
+            (uid, uid),
+        )
+
+    def overview(self):
+        return self.one("""SELECT (SELECT COUNT(*) FROM users) AS users,
+            (SELECT COALESCE(SUM(cents),0) FROM payouts WHERE state='paid') AS paid,
+            (SELECT COUNT(*) FROM payouts WHERE state='pending') AS pending,
+            (SELECT COUNT(*) FROM ledger WHERE kind='task') AS tasks,
+            (SELECT COUNT(*) FROM ledger WHERE kind='ref') AS refs,
+            (SELECT COALESCE(SUM(amount),0) FROM ledger) AS outstanding""")
+
+    def leaders(self, metric, period):
+        where, amount = {
+            "balance": ("1", "SUM(l.amount)"),
+            "refs": ("l.kind='ref'", "COUNT(*)"),
+            "earned": ("l.kind IN ('ref','task')", "SUM(l.amount)"),
+        }[metric]
+        start = beginning("all" if metric == "balance" else period)
+        return self.rows(
+            f"""SELECT p.uid,p.username,p.hidden,{amount} AS score
+            FROM people p JOIN ledger l ON p.uid=l.uid
+            WHERE NOT p.banned AND l.created>=? AND {where}
+            GROUP BY p.uid HAVING score>0 ORDER BY score DESC, p.uid LIMIT 10""",
+            (start,),
+        ).fetchall()
+
+    def manual(self):
+        return self.rows(
+            "SELECT * FROM jobs WHERE src='manual' AND enabled>=0 ORDER BY id DESC"
+        ).fetchall()
+
+    def get_job(self, key):
+        return self.one("SELECT * FROM jobs WHERE id=?", (key,))
+
+    def add_manual(self, ch, cents):
+        with self.db:
+            self.db.execute(
+                """INSERT INTO jobs(src,owner,resource,title,links,cents)
+                VALUES('manual',0,?,?,?,?)
+                ON CONFLICT(src,owner,resource) DO UPDATE SET
+                title=excluded.title,links=excluded.links,cents=excluded.cents,enabled=1,updated=CURRENT_TIMESTAMP""",
+                (str(ch.chat_id), ch.title, json.dumps([ch.url]), cents),
+            )
+            return self.one("SELECT * FROM jobs WHERE src='manual' AND resource=?", (str(ch.chat_id),))
+
+    def switch_job(self, key, value):
+        with self.db:
+            self.db.execute(
+                "UPDATE jobs SET enabled=? WHERE id=? AND src='manual' AND enabled>=0", (value, key)
+            )
+
+    def store_offers(self, uid, offers):
+        cost = int(self.setting("flyer_price"))
+        with self.db:
+            for ref, title, links, signature in offers:
+                # Не заменяем уже выданную подпись и цену, пока предложение активно.
+                self.db.execute(
+                    """INSERT OR IGNORE INTO jobs(src,owner,resource,title,links,signature,cents)
+                    VALUES('flyer',?,?,?,?,?,?)""",
+                    (uid, ref, title, json.dumps(links), signature, cost),
+                )
+                item = self.one(
+                    "SELECT * FROM jobs WHERE src='flyer' AND owner=? AND resource=?", (uid, ref)
+                )
+                if item and item["enabled"] == 0:
+                    self.db.execute(
+                        """UPDATE OR IGNORE jobs SET enabled=1,signature=?,title=?,links=?,
+                        cents=?,updated=CURRENT_TIMESTAMP WHERE id=? AND signature<>?
+                        AND NOT EXISTS (SELECT 1 FROM ledger WHERE uid=? AND kind='task' AND ref=?)""",
+                        (
+                            signature,
+                            title,
+                            json.dumps(links),
+                            cost,
+                            item["id"],
+                            signature,
+                            uid,
+                            str(item["id"]),
+                        ),
+                    )
+
+    def available(self, uid, flyer):
+        return self.rows(
+            """SELECT * FROM jobs j WHERE j.enabled=1 AND
+            (j.src='manual' OR (j.src='flyer' AND j.owner=? AND ?))
+            AND NOT EXISTS(SELECT 1 FROM ledger WHERE uid=? AND kind='task' AND ref=CAST(j.id AS TEXT))
+            ORDER BY j.src DESC,j.id""",
+            (uid, bool(flyer), uid),
+        ).fetchall()
+
+    def has_task(self, uid, key):
+        return bool(
+            self.one("SELECT 1 FROM ledger WHERE uid=? AND kind='task' AND ref=?", (uid, str(key)))
+        )
+
+    def dismiss(self, uid, key):
+        with self.db:
+            self.dismiss_inside(uid, key)
+
+    def _entry(self, uid, kind, ref, cents):
+        return self.db.execute(
+            "INSERT INTO ledger(uid,kind,ref,amount) VALUES(?,?,?,?)", (uid, kind, str(ref), cents)
+        )
+
+    def complete(self, uid, key, quoted):
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            j = self.get_job(key)
+            if (
+                not j
+                or j["enabled"] != 1
+                or j["owner"] not in (0, uid)
+                or quoted != j["cents"]
+                or self.has_task(uid, key)
+                or self.person(uid)["banned"]
+            ):
+                return 0, None
+            self._entry(uid, "task", key, quoted)
+            if j["src"] == "flyer":
+                self.dismiss_inside(uid, key)
+            inviter = self.one("SELECT invited_by FROM users WHERE id=?", (uid,))[0]
+            if (
+                inviter
+                and self.wallet(uid)["done"] >= REQUIRED
+                and not self.person(inviter)["banned"]
+                and not self.one("SELECT 1 FROM ledger WHERE kind='ref' AND ref=?", (str(uid),))
+            ):
+                self._entry(inviter, "ref", uid, REF_BONUS)
+                return quoted, inviter
+            return quoted, None
+
+    def dismiss_inside(self, uid, key):
+        self.db.execute("UPDATE jobs SET enabled=0 WHERE id=? AND src='flyer' AND owner=?", (key, uid))
+
+    def adjust(self, uid, cents, token):
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            if self.wallet(uid)["balance"] + cents < 0:
+                raise ValueError("Недостаточно средств для такого списания.")
+            if self.one("SELECT 1 FROM ledger WHERE uid=? AND kind='admin' AND ref=?", (uid, token)):
+                return False
+            self._entry(uid, "admin", token, cents)
+            return True
+
+    def payouts(self, uid=None):
+        if uid is None:
+            return self.rows("SELECT * FROM payouts WHERE state='pending' ORDER BY id").fetchall()
+        return self.rows(
+            """SELECT * FROM payouts WHERE uid=? AND state IN ('pending','paid','rejected')
+                          ORDER BY id DESC LIMIT 10""",
+            (uid,),
+        ).fetchall()
+
+    def payout(self, key):
+        return self.one("SELECT * FROM payouts WHERE id=?", (key,))
+
+    def quote(self, uid, amount):
+        if amount not in OPTIONS:
+            raise ValueError("Выбери сумму из списка.")
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            if self.one("SELECT 1 FROM payouts WHERE uid=? AND state='pending'", (uid,)):
+                raise ValueError("У тебя уже есть заявка на рассмотрении.")
+            if self.wallet(uid)["balance"] < amount * 100:
+                raise ValueError("Недостаточно звёзд. Выполняй задания или приглашай друзей.")
+            self.db.execute(
+                "DELETE FROM payouts WHERE state='draft' AND (uid=? OR created<datetime('now','-1 day'))",
+                (uid,),
+            )
+            token = secrets.token_hex(12)
+            self.db.execute(
+                "INSERT INTO payouts(uid,username,cents,ticket) VALUES(?,?,?,?)",
+                (uid, self.person(uid)["username"], amount * 100, token),
+            )
+            return token
+
+    def cancel_quote(self, uid):
+        with self.db:
+            self.db.execute("DELETE FROM payouts WHERE uid=? AND state='draft'", (uid,))
+
+    def submit(self, uid, ticket):
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            row = self.one(
+                """SELECT * FROM payouts WHERE uid=? AND ticket=? AND state='draft'
+                               AND created>=datetime('now','-10 minutes')""",
+                (uid, ticket),
+            )
+            if not row or self.person(uid)["banned"]:
+                raise ValueError("Заявка уже отправлена или устарела. Проверь историю.")
+            if self.wallet(uid)["balance"] < row["cents"]:
+                raise ValueError("Баланс изменился. Недостаточно звёзд.")
+            self._entry(uid, "hold", row["id"], -row["cents"])
+            self.db.execute(
+                "UPDATE payouts SET state='pending',created=CURRENT_TIMESTAMP WHERE id=?", (row["id"],)
+            )
+            return self.payout(row["id"])
+
+    def resolve(self, key, state):
+        if state not in ("paid", "rejected"):
+            raise ValueError("Неизвестный статус.")
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            row = self.payout(key)
+            if not row or row["state"] != "pending":
+                return None
+            if state == "rejected":
+                self._entry(row["uid"], "refund", key, row["cents"])
+            self.db.execute(
+                "UPDATE payouts SET state=?,resolved=CURRENT_TIMESTAMP WHERE id=?", (state, key)
+            )
+            return self.payout(key)
+
+
+# Flyer. Поля API совместимы с flyerapi 1.3.3, внешний пакет не нужен.
+
+
+class FlyerUnavailable(Exception):
+    pass
+
+
+class Flyer:
+    TYPES: ClassVar = {
+        "start bot": "Запусти бота",
+        "subscribe channel": "Подпишись на канал",
+        "give boost": "Поддержи канал голосом",
+        "follow link": "Перейди по ссылке",
+        "perform action": "Выполни задание",
+    }
+
+    def __init__(self, key):
+        self.key = key
+
+    def request(self, method, **fields):
+        if not self.key:
+            raise FlyerUnavailable()
+        conn = HTTPSConnection("api.flyerhubs.com", timeout=6)
+        try:
+            data = json.dumps(dict(key=self.key, **fields)).encode()
+            conn.request("POST", "/" + method, body=data, headers={"Content-Type": "application/json"})
+            response = conn.getresponse()
+            if response.status != 200:
+                raise FlyerUnavailable()
+            obj = json.loads(response.read(2_000_000))
+            if not isinstance(obj, dict) or not obj or obj.get("error"):
+                raise FlyerUnavailable()
+            return obj
+        except (OSError, HTTPException, ValueError, RecursionError):
+            raise FlyerUnavailable() from None
+        finally:
+            conn.close()
+
+    @staticmethod
+    def safe_link(link):
+        if not isinstance(link, str) or not 8 < len(link) <= 1200 or any(c.isspace() for c in link):
+            return False
+        try:
+            parts = urlsplit(link)
+            return bool(
+                parts.scheme == "https" and parts.hostname and not parts.username and not parts.password
+            )
+        except ValueError:
+            return False
+
+    def offers(self, uid, lang):
+        items = self.request("get_tasks", user_id=uid, language_code=lang or "ru", limit=5).get("result")
+        if not isinstance(items, list):
+            raise FlyerUnavailable()
+        offers = []
+        for t in items[:5]:
+            if not isinstance(t, dict) or t.get("status") not in ("incomplete", "abort"):
+                continue
+            signature, links = t.get("signature"), t.get("links")
+            if not isinstance(signature, str) or not 1 <= len(signature) <= 4096:
+                continue
+            if (
+                not isinstance(links, list)
+                or not 1 <= len(links) <= 6
+                or not all(map(self.safe_link, links))
+            ):
+                continue
+            action = str(t.get("task", ""))
+            label = self.TYPES.get(action, "Выполни задание")
+            name = t.get("name") or t.get("title") or ""
+            title = label + (" · " + name[:60] if isinstance(name, str) and name else "")
+            ref = str(t.get("task_id") or json.dumps(sorted(set(links))))
+            offers.append((ref, title, links, signature))
+        return offers
+
+    def check(self, signature):
+        result = self.request("check_task", signature=signature).get("result")
+        if not isinstance(result, str):
+            raise FlyerUnavailable()
+        return result.strip().lower()
+
+
+# Пользовательские экраны PopaGifts.
+
+BACK = [[button("Назад", "home")]]
+STATUS = {"paid": "выплачено", "rejected": "возвращено", "pending": "на проверке"}
+
+
+def payout_title(cents):
+    if cents == PREMIUM * 100:
+        return f"Telegram Premium — {PREMIUM} ⭐"
+    return f"{cents // 100} ⭐"
+
+
+def user_label(username):
+    return "@" + escape(username) if username else "без @ника"
+
+
+class Menu:
+    def __init__(self, bot):
+        self.bot, self.e = bot, bot.eco
+
+    def handle(self, uid, mid, action, sender, code):
+        def send(text, rows=BACK):
+            self.bot.screen(uid, mid, text, rows)
+
+        e = self.e
+        p, w = e.person(uid), e.wallet(uid)
+        amount = stars(w["balance"])
+        url = f"https://t.me/{self.bot.username}?start={code}"
+        if action == "invite":
+            share = "https://t.me/share/url?" + urlencode({"url": url, "text": "Заходи в PopaGifts!"})
+            send(
+                "🔗 <b>Рефералы · PopaGifts</b>\n\n"
+                f"За приглашённого друга — <b>{REF_BONUS // 100} ⭐</b>.\n"
+                "Друг должен впервые запустить бота по твоей ссылке и выполнить "
+                f"<b>{REQUIRED} заданий</b> спонсоров.\n\n"
+                f"🔗 Твоя ссылка\n{url}\n\n"
+                f"👥 Всего приглашено — {w['invited']}\n✅ Засчитано — {w['credited']}\n\n"
+                f"💰 Баланс — <b>{amount} ⭐</b>\n\n"
+                "⚠️ Награда начисляется один раз после проверки заданий.",
+                [
+                    [link_button("Поделиться", share)],
+                    [{"text": "Скопировать ссылку", "copy_text": {"text": url}}],
+                ]
+                + BACK,
+            )
+        elif action == "profile":
+            name = (
+                user_label(p["username"])
+                if p["username"]
+                else escape(sender.get("first_name") or "Участник")
+            )
+            send(
+                f"🪪 <b>Профиль</b>\n\nНик — {name}\n\n"
+                f"👥 Друзей приглашено — {w['invited']}\n"
+                f"🏆 Заработано — {stars(w['earned'])} ⭐\n"
+                f"💰 Баланс — <b>{amount} ⭐</b>\n"
+                f"ID — <code>{uid}</code>\nЗаданий выполнено — {w['done']}"
+            )
+        elif action == "info":
+            overview = e.overview()
+            send(
+                f"ℹ️ <b>Информация · PopaGifts</b>\n\n💫 Старт бота — {e.setting('start')}\n\n"
+                f"👥 Всего пользователей — {overview['users']}\n\n"
+                f"💰 Всего выплачено — {stars(overview['paid'])} ⭐",
+                [
+                    [button("💰 Топ по балансу", "top:balance:all")],
+                    [
+                        button("👥 Топ по рефералам", "top:refs:all"),
+                        button("🏆 Топ по заработку", "top:earned:all"),
+                    ],
+                ]
+                + BACK,
+            )
+        elif match := re.fullmatch(r"top:(balance|refs|earned):(day|week|all)", action):
+            self.top(send, uid, match[1], match[2])
+        elif action == "help":
+            send(
+                "❗ <b>Инструкция · PopaGifts</b>\n\n"
+                "<b>Как заработать?</b>\nНажми «Заработать звезды». Открой задание, выполни его и нажми «Проверить». "
+                "Обязательные подписки для входа не входят в число заданий.\n\n"
+                f"<b>Как получить {REF_BONUS // 100} ⭐ за друга?</b>\nОткрой «Рефералы» и поделись ссылкой. "
+                f"Награда придёт после {REQUIRED} проверенных заданий нового участника.\n\n"
+                "<b>Почему баланс уменьшился, а выплаты нет?</b>\n"
+                "При подтверждении заявки сумма резервируется. Её статус виден в разделе «Вывод». "
+                "Администратор выполняет заявки вручную. При отказе звёзды вернутся на баланс.\n\n"
+                "⭐ — внутренние баллы PopaGifts. Настройки приватности доступны по команде /privacy."
+            )
+        elif action in ("privacy", "hide", "unhide", "flyeroff", "flyeron"):
+            if action in ("hide", "unhide"):
+                e.flag(uid, "hidden", action == "hide")
+            if action in ("flyeroff", "flyeron"):
+                e.flag(uid, "flyer_consent", action == "flyeron")
+            p = e.person(uid)
+            rows = [
+                [
+                    button(
+                        "Показывать ник" if p["hidden"] else "Скрыть ник в топе",
+                        "unhide" if p["hidden"] else "hide",
+                    )
+                ]
+            ]
+            if self.bot.flyer.key:
+                active = p["flyer_consent"] == 1
+                rows.append(
+                    [
+                        button(
+                            "Отключить Flyer" if active else "Разрешить Flyer",
+                            "flyeroff" if active else "flyeron",
+                        )
+                    ]
+                )
+            send(
+                "<b>Приватность</b>\n\nДля учёта заданий, рефералов и заявок бот сохраняет Telegram ID, "
+                "@ник, историю действий и баланс. В топе можно скрыть ник. "
+                "Если разрешить задания Flyer, сервис получит твой Telegram ID и код языка "
+                "для подбора заданий. Выполнения проверяются по выданному сервисом коду.",
+                rows + BACK,
+            )
+        elif action == "withdraw" or action == "history" or action.startswith(("cash:", "sendcash:")):
+            self.cash(send, uid, action, p, w)
+        elif action in ("earn", "optin", "localonly", "refresh") or action.startswith(
+            ("jobs:", "job:", "done:", "skip:")
+        ):
+            self.tasks(send, uid, action, sender, p)
+        else:
+            rows = [
+                [button("Заработать звезды", "earn", "primary")],
+                [button("Рефералы", "invite"), button("Профиль", "profile")],
+                [button("Вывод", "withdraw"), button("Статистика", "info")],
+                [button("Инструкция", "help")],
+            ]
+            if uid == self.bot.admin_id:
+                rows.append([button("🛠 Админ-панель", "admin")])
+            send(
+                f"<b>PopaGifts</b>\n\n🔗 Получи личную ссылку — жми «Рефералы».\n\n"
+                f"👥 Приглашай друзей — <b>{REF_BONUS // 100} ⭐</b> за каждого, кто выполнит {REQUIRED} заданий!",
+                rows,
+            )
+
+    def top(self, send, uid, metric, period):
+        periods = {"day": "Сегодня", "week": "Неделя", "all": "Всё время"}
+        labels = {"balance": "💰 Баланс", "refs": "👥 Рефералы", "earned": "🏆 Заработок"}
+        titles = {
+            "balance": "💰 Топ по балансу",
+            "refs": "👥 Топ по рефералам",
+            "earned": "🏆 Топ по заработку",
+        }
+        title = titles[metric]
+        rows = []
+        if metric != "balance":
+            title += " · " + periods[period].lower()
+            rows.append(
+                [
+                    button(v + (" ✓" if k == period else ""), f"top:{metric}:{k}")
+                    for k, v in periods.items()
+                ]
+            )
+        rows.append(
+            [button(v + (" ✓" if k == metric else ""), f"top:{k}:{period}") for k, v in labels.items()]
+        )
+        ranking = self.e.leaders(metric, period)
+        lines = [f"<b>{title}</b>", ""]
+        place = None
+        for i, row in enumerate(ranking, 1):
+            if row["uid"] == uid:
+                place = i
+            name = "Участник" if row["hidden"] or not row["username"] else user_label(row["username"])
+            score = str(row["score"]) if metric == "refs" else stars(row["score"]) + " ⭐"
+            prefix = ["🥇", "🥈", "🥉"][i - 1] if i <= 3 else f"{i}."
+            lines.append(f"{prefix} {name} — {score}")
+        if not ranking:
+            lines.append("Пока нет результатов.")
+        lines += ["", f"Твоё место — {place}." if place else "⚠️ Тебя в этом топе пока нет."]
+        send("\n".join(lines), rows + [[button("Назад", "info")]])
+
+    def cash(self, send, uid, action, p, w):
+        e = self.e
+        back = [[button("Назад", "withdraw")]]
+        if action == "history":
+            lines = ["<b>Мои заявки</b>", ""]
+            for item in e.payouts(uid):
+                lines.append(f"№{item['id']} · {payout_title(item['cents'])} · {STATUS[item['state']]}")
+            send("\n".join(lines) if len(lines) > 2 else "Заявок пока нет.", back)
+            return
+        if action == "withdraw":
+            rows = [
+                [button(str(n), f"cash:{n}") for n in PAYOUTS],
+                [button(payout_title(PREMIUM * 100), f"cash:{PREMIUM}", "success")],
+            ]
+            if e.payouts(uid):
+                rows.append([button("Мои заявки", "history")])
+            send(
+                f"💫 <b>Вывод звезд</b>\n\nБаланс — <b>{stars(w['balance'])} ⭐</b>\n\n"
+                "Суммы — 15, 25, 50, 100.\n\n"
+                "Ориентир — от 5 минут до 24 часов. Заявки обрабатывает администратор вручную.\n\n"
+                "Выбери вариант или напиши сумму.",
+                rows + BACK,
+            )
+            return
+        try:
+            if action.startswith("cash:"):
+                if action[5:] not in map(str, OPTIONS):
+                    raise ValueError("Выбери сумму из списка.")
+                n = int(action[5:])
+                ticket = e.quote(uid, n)
+                send(
+                    f"<b>Подтверди заявку</b>\n\n{payout_title(n * 100)}\n"
+                    f"Получатель — {user_label(p['username'])} · <code>{uid}</code>\n\n"
+                    f"Зарезервируем {n} ⭐ с твоего внутреннего баланса. При отказе вернём их.",
+                    [
+                        [button("Подтвердить", "sendcash:" + ticket, "success")],
+                        [button("Отмена", "withdraw")],
+                    ],
+                )
+                return
+            item = e.submit(uid, action.partition(":")[2])
+        except ValueError as err:
+            send(escape(str(err)), [[button("Мои заявки", "history")]] + back)
+            return
+        self.bot.notify(
+            self.bot.admin_id,
+            f"💸 <b>Новая заявка №{item['id']}</b>\n"
+            f"{payout_title(item['cents'])} · {user_label(item['username'])}\nID — <code>{uid}</code>",
+            [[button("Рассмотреть", f"mgr:view:{item['id']}")]],
+        )
+        send(
+            f"✅ Заявка №{item['id']} отправлена администратору.\n\n"
+            "Сумма зарезервирована. О ходе заявки можно узнать в разделе «Вывод».",
+            [[button("Мои заявки", "history")]] + BACK,
+        )
+
+    def tasks(self, send, uid, action, sender, p):
+        e, flyer = self.e, self.bot.flyer
+        enabled = bool(flyer.key and e.setting("flyer_on") == "1")
+        if action in ("optin", "localonly"):
+            e.flag(uid, "flyer_consent", action == "optin")
+            p = e.person(uid)
+        if enabled and p["flyer_consent"] == -1:
+            send(
+                "<b>Задания спонсоров</b>\n\nЧтобы показать задания Flyer, бот передаст сервису "
+                "твой Telegram ID и код языка. Ты можешь выбрать только задания PopaGifts. "
+                "Изменить выбор можно через /privacy.",
+                [
+                    [button("Показывать задания Flyer", "optin", "primary")],
+                    [button("Только PopaGifts", "localonly")],
+                ]
+                + BACK,
+            )
+            return
+        allow = enabled and p["flyer_consent"] == 1
+        back = [[button("К заданиям", "jobs:0")]] + BACK
+        if m := re.fullmatch(r"(job|done|skip):([0-9]{1,18})(?::([0-9]{1,10}))?", action):
+            cmd, key = m[1], int(m[2])
+            job = e.get_job(key)
+            if (
+                not job
+                or job["enabled"] != 1
+                or job["owner"] not in (0, uid)
+                or (job["src"] == "flyer" and not allow)
+                or e.has_task(uid, key)
+            ):
+                send("Задание уже выполнено или недоступно.", back)
+                return
+            if cmd == "skip" and job["src"] == "flyer":
+                e.dismiss(uid, key)
+                send("Задание скрыто.", back)
+                return
+            note = ""
+            if cmd == "done" and m[3] != str(job["cents"]):
+                note = "Условия изменились. Проверь сумму и подтверди ещё раз.\n\n"
+            elif cmd == "done":
+                try:
+                    if job["src"] == "flyer":
+                        status = flyer.check(job["signature"])
+                        ok = status in ("complete", "completed")
+                    else:
+                        ok = self.bot.subscribed(int(job["resource"]), uid)
+                    if ok:
+                        credit, inviter = e.complete(uid, key, job["cents"])
+                        if not credit:
+                            send("Задание уже учтено или недоступно.", back)
+                            return
+                        if inviter:
+                            self.bot.notify(
+                                inviter,
+                                f"🎉 Друг выполнил {REQUIRED} заданий. "
+                                f"Начислено {REF_BONUS // 100} ⭐ за приглашение.",
+                            )
+                        send(
+                            f"✅ <b>Задание выполнено</b>\n\nНачислено {stars(credit)} ⭐\n"
+                            f"Баланс — {stars(e.wallet(uid)['balance'])} ⭐",
+                            back,
+                        )
+                        return
+                    note = "Пока нет подтверждения. Выполни все действия и проверь ещё раз.\n\n"
+                except (ApiError, FlyerUnavailable):
+                    note = "Не удалось проверить задание. Попробуй позже.\n\n"
+            links = json.loads(job["links"])
+            rows = [
+                [
+                    dict(
+                        link_button(f"Открыть {i}" if len(links) > 1 else "Открыть", link),
+                        style="primary",
+                    )
+                ]
+                for i, link in enumerate(links, 1)
+            ]
+            rows.append([button("Проверить", f"done:{key}:{job['cents']}", "success")])
+            if job["src"] == "flyer":
+                rows.append([button("Пропустить", f"skip:{key}")])
+            task = ("Подпишись на канал " if job["src"] == "manual" else "") + escape(job["title"])
+            send(
+                f"{note}<b>{task}</b>\n\nНаграда — {stars(job['cents'])} ⭐\n"
+                "После выполнения нажми «Проверить».",
+                rows + back,
+            )
+            return
+        error = False
+        if allow and action in ("earn", "optin", "refresh"):
+            try:
+                offers = flyer.offers(uid, sender.get("language_code"))
+                e.store_offers(uid, offers)
+            except FlyerUnavailable:
+                error = True
+        jobs = e.available(uid, allow)
+        page = int(action.split(":")[1]) if re.fullmatch(r"jobs:[0-9]{1,8}", action) else 0
+        subset, arrows = page_of(jobs, page, "jobs")
+        rows = [[button(f"{j['title'][:30]} · {stars(j['cents'])} ⭐", f"job:{j['id']}")] for j in subset]
+        text = "💫 <b>Выбери задание</b>" if jobs else "😴 Заданий пока нет — загляни позже."
+        if error:
+            text += "\n\nFlyer временно недоступен. Попробуй обновить задания позже."
+        if allow:
+            arrows.append([button("↻ Обновить", "refresh")])
+        send(text, rows + arrows + BACK)
+
+
+# Настройка спонсорских заданий, проверка заявок и балансов.
+
+
+class Manager:
+    def manager(self, action, msg, send):
+        # Вызывается из Panel.handle только после сверки ADMIN_ID.
+        e, f = self.bot.eco, self.bot.flyer
+        root = [[button("‹ Админ-панель", "admin")]]
+        jobs = [[button("‹ Задания", "mgr:jobs")]]
+        pending = [[button("‹ Выводы", "mgr:cash")]]
+        cancel = [[button("Отмена", "admin")]]
+        if action == "mgr:input" or action.startswith("mgr:commit:"):
+            if not self.step or time.monotonic() >= self.expires:
+                self.reset()
+                send("Время ввода истекло. Начни заново.", root)
+                return
+            try:
+                if action.startswith("mgr:commit:"):
+                    if action != f"mgr:commit:{self.nonce}":
+                        send("Это подтверждение устарело.", root)
+                        return
+                    if self.step == "job_review":
+                        ch, value = self.draft
+                        fresh = self.inspect(ch.chat_id)
+                        if not fresh.url:
+                            fresh = replace(fresh, url=private_link(ch.url))
+                        if fresh != ch:
+                            self.reset()
+                            send("Канал изменился. Начни заново.", jobs)
+                            return
+                        job = e.add_manual(ch, value)
+                        self.reset()
+                        send(f"✅ Задание №{job['id']} включено. Награда — {stars(value)} ⭐.", jobs)
+                    elif self.step == "adjust_review":
+                        target, cents = self.draft
+                        changed = e.adjust(target, cents, self.nonce)
+                        self.reset()
+                        if changed:
+                            self.bot.notify(
+                                target, f"Баланс скорректирован администратором на {stars(cents)} ⭐."
+                            )
+                        send(f"Баланс — {stars(e.wallet(target)['balance'])} ⭐.", root)
+                    else:
+                        send("Подтверждение устарело.", root)
+                    return
+                text = msg.get("text", "").strip()
+                if self.step == "job_channel":
+                    origin = msg.get("forward_origin") or {}
+                    if origin and origin.get("type") != "channel":
+                        raise ValueError("Перешли пост из канала.")
+                    ref = origin["chat"]["id"] if origin else channel_ref(text)
+                    ch = self.inspect(ref)
+                    if not ch.url:
+                        self.start_step("job_link", ch)
+                        send("Пришли постоянную ссылку для вступления в закрытый канал.", cancel)
+                        return
+                elif self.step == "job_link":
+                    ch = replace(self.draft, url=private_link(text))
+                elif self.step == "job_cost":
+                    v = price(text)
+                    ch = self.draft
+                    self.start_step("job_review", (ch, v))
+                    send(
+                        f"<b>{escape(ch.title)}</b> · {stars(v)} ⭐ за подписку.\n\n"
+                        "Если канал уже есть, обновится цена. Повторной награды за этот канал не будет.",
+                        [
+                            [link_button("Проверить ссылку", ch.url)],
+                            [button("Сохранить и включить", "mgr:commit:" + self.nonce, "success")],
+                        ]
+                        + cancel,
+                    )
+                    return
+                elif self.step == "flyer_price":
+                    v = price(text)
+                    e.set("flyer_price", v)
+                    self.reset()
+                    send(
+                        f"Новые задания Flyer — {stars(v)} ⭐. В уже выданных заданиях цена сохранится.",
+                        root,
+                    )
+                    return
+                elif self.step == "lookup":
+                    if not re.fullmatch(r"[0-9]{1,16}", text) or not e.person(int(text)):
+                        raise ValueError("Такого ID пока нет в боте. Введи числовой ID ещё раз.")
+                    self.reset()
+                    self.account(int(text), send, root)
+                    return
+                elif self.step == "adjust":
+                    v = price(text, signed=True)
+                    target = self.draft
+                    self.start_step("adjust_review", (target, v))
+                    send(
+                        f"Изменить баланс <code>{target}</code> на <b>{stars(v)} ⭐</b>?",
+                        [[button("Подтвердить", "mgr:commit:" + self.nonce)]] + cancel,
+                    )
+                    return
+                else:
+                    send("Используй кнопки последнего сообщения или отмени действие.", cancel)
+                    return
+                self.start_step("job_cost", ch)
+                send(
+                    f"Канал <b>{escape(ch.title)}</b>. Сколько начислять за подписку? Например, 0.50 или 2.",
+                    cancel,
+                )
+            except ValueError as err:
+                send(escape(str(err)), cancel)
+            return
+
+        self.reset()
+        if action == "mgr:add":
+            self.start_step("job_channel")
+            send(
+                "Добавь бота администратором канала спонсора. Пришли @ник, перешли пост или отправь "
+                "ссылку на пост. Это задание с наградой. Обязательные подписки настраиваются отдельно.",
+                cancel,
+            )
+        elif action == "mgr:price":
+            self.start_step("flyer_price")
+            send(
+                "Какую награду указывать в новых заданиях Flyer? Введи сумму в ⭐, например 0.50.", cancel
+            )
+        elif action == "mgr:user":
+            self.start_step("lookup")
+            send("Введи числовой Telegram ID пользователя из его профиля.", cancel)
+        elif action in ("mgr:flyer", "mgr:enable", "mgr:disable", "mgr:ping"):
+            status = ""
+            if action == "mgr:ping" and f.key:
+                try:
+                    f.request("get_me")
+                    status = "✅ Flyer ответил на запрос.\n\n"
+                except FlyerUnavailable:
+                    status = "⚠️ Нет подтверждения. Проверь FLYER_API_KEY и доступность Flyer.\n\n"
+            if action in ("mgr:enable", "mgr:disable"):
+                e.set("flyer_on", int(action == "mgr:enable"))
+            active = e.setting("flyer_on") == "1"
+            setting = ("Включён" if active else "Отключён") if f.key else "Добавь FLYER_API_KEY в Railway"
+            rows = [[button("Изменить награду Flyer", "mgr:price")]]
+            if f.key:
+                rows += [
+                    [
+                        button(
+                            "Отключить Flyer" if active else "Включить Flyer",
+                            "mgr:disable" if active else "mgr:enable",
+                        )
+                    ],
+                    [button("Проверить подключение", "mgr:ping")],
+                ]
+            send(
+                f"{status}<b>Flyer · Экономика</b>\n\n{setting}\n"
+                f"Награда за задание — {stars(int(e.setting('flyer_price')))} ⭐\n"
+                f"За друга — {REF_BONUS // 100} ⭐ после {REQUIRED} заданий.\n\n"
+                "Награды являются внутренними баллами. Выплаты проводишь ты вручную.",
+                rows + root,
+            )
+        elif m := re.fullmatch(r"mgr:(jobs|cash)(?::([0-9]{1,8}))?", action):
+            manual = m[1] == "jobs"
+            items = e.manual() if manual else e.payouts()
+            subset, arrows = page_of(items, int(m[2] or 0), "mgr:" + m[1])
+            if manual:
+                rows = [
+                    [button("➕ Добавить задание", "mgr:add", "success")],
+                    [button("Flyer и размер награды", "mgr:flyer")],
+                ]
+                rows += [
+                    [
+                        button(
+                            ("🟢 " if j["enabled"] else "⚪ ")
+                            + j["title"][:24]
+                            + " · "
+                            + stars(j["cents"])
+                            + " ⭐",
+                            f"mgr:job:{j['id']}",
+                        )
+                    ]
+                    for j in subset
+                ]
+                send(
+                    f"📝 <b>Свои задания</b> · {len(items)}\n\nОдин канал — одно выполнение на участника.",
+                    rows + arrows + root,
+                )
+            else:
+                rows = [
+                    [
+                        button(
+                            f"№{r['id']} · {payout_title(r['cents'])} · {user_label(r['username'])}",
+                            f"mgr:view:{r['id']}",
+                        )
+                    ]
+                    for r in subset
+                ]
+                send(
+                    f"💸 <b>Заявки на вывод</b> · {len(items)}\n\n"
+                    "Переводи награду вручную. Перед переводом проверь ID и статус заявки.",
+                    rows + arrows + root,
+                )
+        elif m := re.fullmatch(r"mgr:(job|pause|resume|delete|drop):([0-9]{1,18})", action):
+            cmd, key = m[1], int(m[2])
+            item = e.get_job(key)
+            if not item or item["src"] != "manual" or item["enabled"] < 0:
+                send("Такого задания уже нет.", jobs)
+                return
+            if cmd == "delete":
+                send(
+                    "Убрать задание из списка? Начисленные награды сохранятся.",
+                    [[button("Убрать", f"mgr:drop:{key}", "danger")]] + jobs,
+                )
+                return
+            if cmd == "drop":
+                e.switch_job(key, -1)
+                send("Задание убрано.", jobs)
+                return
+            if cmd == "resume":
+                try:
+                    self.inspect(int(item["resource"]))
+                except ValueError as exc:
+                    send(escape(str(exc)), jobs)
+                    return
+            if cmd in ("pause", "resume"):
+                e.switch_job(key, int(cmd == "resume"))
+                item = e.get_job(key)
+            toggle = (
+                button("Отключить", f"mgr:pause:{key}")
+                if item["enabled"]
+                else button("Включить", f"mgr:resume:{key}")
+            )
+            done = e.one("SELECT COUNT(*) FROM ledger WHERE kind='task' AND ref=?", (str(key),))[0]
+            send(
+                f"<b>{escape(item['title'])}</b> · {stars(item['cents'])} ⭐\n"
+                f"Выполнений — {done}. Для смены цены или ссылки добавь канал заново.",
+                [[toggle, button("Убрать", f"mgr:delete:{key}", "danger")]] + jobs,
+            )
+        elif m := re.fullmatch(r"mgr:(view|pay|reject|paid|rejected):([0-9]{1,18})", action):
+            cmd, key = m[1], int(m[2])
+            r = e.payout(key)
+            if not r or r["state"] != "pending":
+                send("Заявка уже обработана или недоступна.", pending)
+                return
+            user = r["uid"]
+            title = payout_title(r["cents"])
+            details = (
+                f"<b>Заявка №{key}</b> · {title}\n"
+                f"Ник при создании — {user_label(r['username'])}\nID — <code>{user}</code>\n"
+                f"Создана {r['created']} UTC\n"
+            )
+            if cmd == "view":
+                send(
+                    details + "\nСверь ID получателя и выполни перевод самостоятельно. "
+                    "Кнопка выплаты только меняет статус заявки.",
+                    [
+                        [
+                            button("Я выплатил", f"mgr:pay:{key}", "success"),
+                            button("Отклонить", f"mgr:reject:{key}", "danger"),
+                        ],
+                        [button("Пользователь", f"mgr:person:{user}")],
+                    ]
+                    + pending,
+                )
+                return
+            if cmd in ("pay", "reject"):
+                pay = cmd == "pay"
+                msg = (
+                    "Подтверди, что уже отправил награду вручную."
+                    if pay
+                    else "Вернуть резерв на баланс пользователя?"
+                )
+                state = "paid" if pay else "rejected"
+                send(
+                    details + "\n" + msg,
+                    [
+                        [
+                            button("Да, подтвердить", f"mgr:{state}:{key}"),
+                            button("Отмена", f"mgr:view:{key}"),
+                        ]
+                    ],
+                )
+                return
+            if e.resolve(key, cmd):
+                note = (
+                    "администратор отметил выплату."
+                    if cmd == "paid"
+                    else "отклонена. Сумма возвращена на баланс."
+                )
+                self.bot.notify(user, f"Заявка №{key} · {title} — {note}")
+                send(f"Готово. Заявка №{key} — {note}", pending)
+            else:
+                send("Заявка уже обработана.", pending)
+        elif m := re.fullmatch(r"mgr:(person|change|ban|unban):([0-9]{1,16})", action):
+            key = int(m[2])
+            if not e.person(key):
+                send("ID не найден.", root)
+            elif m[1] == "change":
+                self.start_step("adjust", key)
+                send("Введи изменение баланса, например 5 или -2.50. Потребуется подтверждение.", cancel)
+            else:
+                if m[1] in ("ban", "unban") and key != self.bot.admin_id:
+                    e.flag(key, "banned", m[1] == "ban")
+                self.account(key, send, root)
+        else:
+            send("Открой панель заново.", root)
+
+    def account(self, uid, send, root):
+        p, w = self.bot.eco.person(uid), self.bot.eco.wallet(uid)
+        rows = [[button("Изменить баланс", f"mgr:change:{uid}")]]
+        if uid != self.bot.admin_id:
+            rows.append(
+                [
+                    button("Разбанить", f"mgr:unban:{uid}")
+                    if p["banned"]
+                    else button("Забанить", f"mgr:ban:{uid}")
+                ]
+            )
+        send(
+            f"{user_label(p['username'])} · <code>{uid}</code>\n"
+            f"Баланс — {stars(w['balance'])} ⭐\nЗаработано — {stars(w['earned'])} ⭐\n"
+            f"Заданий — {w['done']}\nЗасчитано друзей — {w['credited']} из {w['invited']}",
+            rows + root,
+        )
+
+
+# Личная админ-панель. Ни один callback не даёт прав сам по себе.
+
+
+class Panel(Manager):
+    def __init__(self, bot):
+        self.bot = bot
+        self.store = bot.channels
+        self.reset()
+
+    def reset(self):
+        self.step = None
+        self.draft = None
+        self.nonce = None
+        self.expires = 0
+
+    def start_step(self, name, draft=None):
+        self.step, self.draft = name, draft
+        self.nonce = secrets.token_hex(6)
+        self.expires = time.monotonic() + 600
+
+    def inspect(self, ref):
+        return inspect_channel(self.bot.api, self.bot.bot_id, ref)
+
+    def handle(self, uid, mid, action, msg):
+        def send(text, rows):
+            self.bot.screen(uid, mid, text, rows)
+
+        if uid != self.bot.admin_id:
+            send("Этот раздел доступен только администратору бота.", [[button("‹ В меню", "home")]])
+            return
+
+        if action.startswith("mgr:"):
+            self.manager(action, msg, send)
+            return
+        back = [button("‹ Каналы ОП", "op:list")]
+        cancel = [button("Отмена", "op:list")]
+        root = [button("‹ Админ-панель", "admin")]
+        if action == "admin":
+            self.reset()
+            channels = self.store.listing()
+            on = sum(ch.enabled for ch in channels)
+            details = (
+                f"Обязательных каналов — <b>{on}</b> из {len(channels)}."
+                if on
+                else (
+                    "Сейчас вход свободный. Чтобы включить проверку, добавь канал или включи его в списке."
+                )
+            )
+            o = self.bot.eco.overview()
+            total_jobs = sum(j["enabled"] for j in self.bot.eco.manual())
+            send(
+                "🛠 <b>Админ-панель · PopaGifts</b>\n\n" + details,
+                [
+                    [button("📊 Статистика", "stats"), button("📢 Каналы ОП", "op:list")],
+                    [
+                        button(f"📝 Задания ({total_jobs})", "mgr:jobs"),
+                        button(f"💸 Выводы ({o['pending']})", "mgr:cash"),
+                    ],
+                    [
+                        button("📊 Экономика · Flyer", "mgr:flyer", "success"),
+                        button("💰 Балансы", "mgr:user"),
+                    ],
+                    [button("👤 Инфо и бан", "mgr:user")],
+                    [button("‹ В меню бота", "home")],
+                ],
+            )
+            return
+        if action == "stats":
+            self.reset()
+            o = self.bot.eco.overview()
+            send(
+                "📊 <b>Статистика бота</b>\n\n"
+                f"Участников — <b>{o['users']}</b>\nЗаданий выполнено — <b>{o['tasks']}</b>\n"
+                f"Засчитано рефералов — <b>{o['refs']}</b>\n"
+                f"На балансах — {stars(o['outstanding'])} ⭐\n"
+                f"Выплачено — {stars(o['paid'])} ⭐\n"
+                f"Заявок в очереди — {o['pending']}\n"
+                f"Активных каналов ОП — <b>{len(self.store.listing(True))}</b>",
+                [[button("↻ Обновить", "stats")], root],
+            )
+            return
+        if action == "op:add":
+            self.start_step("channel")
+            send(
+                "➕ <b>Добавить канал</b>\n\n"
+                "1. Назначь бота администратором канала.\n"
+                "2. Пришли сюда @ник канала, ссылку на пост, числовой ID или перешли пост из канала.\n\n"
+                "Для закрытого канала я отдельно попрошу ссылку для вступления. "
+                "Чтобы обновить ссылку, добавь тот же канал ещё раз.",
+                [cancel],
+            )
+            return
+        if action == "op:input" or action.startswith("op:save:"):
+            if not self.step or time.monotonic() >= self.expires:
+                self.reset()
+                send(
+                    "Время ввода истекло. Начни добавление заново.",
+                    [[button("➕ Добавить канал", "op:add")], back],
+                )
+                return
+            try:
+                if action.startswith("op:save:"):
+                    if self.step != "review" or action != f"op:save:{self.nonce}":
+                        send("Это подтверждение устарело. Используй последнюю карточку.", [back])
+                        return
+                    fresh = self.inspect(self.draft.chat_id)
+                    if not fresh.url:
+                        if not self.draft.url.startswith(("https://t.me/+", "https://t.me/joinchat/")):
+                            self.start_step("invite", fresh)
+                            send("Канал стал закрытым. Пришли ссылку для вступления.", [cancel])
+                            return
+                        fresh = replace(fresh, url=private_link(self.draft.url))
+                    if fresh != self.draft:
+                        self.start_step("review", fresh)
+                        self.review(send)
+                        return
+                    key = self.store.save(fresh)
+                    self.reset()
+                    self.detail(send, self.store.get(key), "✅ Канал сохранён и включён.\n\n")
+                    return
+                if self.step == "review":
+                    self.review(send)
+                    return
+                text = msg.get("text", "").strip()
+                if self.step == "channel":
+                    origin = msg.get("forward_origin") or {}
+                    if origin and origin.get("type") != "channel":
+                        raise ValueError("Перешли оригинальный пост именно из канала.")
+                    ref = origin["chat"]["id"] if origin else channel_ref(text)
+                    ch = self.inspect(ref)
+                    if not ch.url:
+                        self.start_step("invite", ch)
+                        send(
+                            f"🔐 <b>{escape(ch.title)}</b>\n\n"
+                            "Теперь пришли постоянную ссылку для вступления вида https://t.me/+… "
+                            "из настроек этого канала. Она будет видна пользователям бота.",
+                            [cancel],
+                        )
+                        return
+                else:
+                    ch = replace(self.draft, url=private_link(text))
+                self.start_step("review", ch)
+                self.review(send)
+            except ValueError as exc:
+                send(
+                    "⚠️ " + escape(str(exc)) + "\n\nПовтори ввод или начни заново.",
+                    [[button("Начать заново", "op:add")], cancel],
+                )
+            return
+
+        self.reset()
+        if action == "op:list" or re.fullmatch(r"op:list:[0-9]{1,8}", action):
+            page = 0 if action == "op:list" else int(action.rsplit(":", 1)[1])
+            channels = self.store.listing()
+            subset, arrows = page_of(channels, page, "op:list")
+            on = sum(ch.enabled for ch in channels)
+            body = (
+                f"Включено — <b>{on}</b> из {len(channels)}.\n"
+                "Нажми на канал для настройки. 🟢 Включён · ⚪ Выключен."
+                if channels
+                else "Здесь появятся обязательные подписки."
+            )
+            if not on:
+                body += "\n\nПока все каналы выключены или список пуст, вход свободный."
+            rows = [[button("➕ Добавить канал", "op:add", "success")]]
+            rows += [
+                [button(("🟢 " if ch.enabled else "⚪ ") + ch.title[:40], f"op:show:{ch.key}")]
+                for ch in subset
+            ]
+            send("📢 <b>Каналы ОП</b>\n\n" + body, rows + arrows + [root])
+            return
+        match = re.fullmatch(r"op:(show|off|on|ask|remove|test):([0-9]{1,18})", action)
+        if not match:
+            send("Кнопка устарела. Открой список заново.", [back])
+            return
+        task, key = match[1], int(match[2])
+        ch = self.store.get(key)
+        if ch is None:
+            send("Этого канала уже нет в списке.", [back])
+            return
+        if task == "ask":
+            send(
+                f"Убрать <b>{escape(ch.title)}</b> из обязательных подписок?\n\n"
+                "Канал в Telegram и уже засчитанные приглашения сохранятся.",
+                [
+                    [
+                        button("Удалить из ОП", f"op:remove:{key}", "danger"),
+                        button("Отмена", f"op:show:{key}"),
+                    ]
+                ],
+            )
+            return
+        if task == "remove":
+            self.store.remove(key)
+            send(
+                "Канал удалён из списка ОП."
+                + ("" if self.store.listing(True) else " Теперь вход свободный."),
+                [back],
+            )
+            return
+        info = ""
+        if task == "off":
+            ch = replace(ch, enabled=False)
+            self.store.save(ch)
+            if not self.store.listing(True):
+                info = "Теперь вход свободный.\n\n"
+        if task in ("on", "test"):
+            try:
+                current = self.inspect(ch.chat_id)
+                if not current.url:
+                    current = replace(current, url=private_link(ch.url))
+                ch = replace(current, key=key, enabled=(task == "on" or ch.enabled))
+                self.store.save(ch)
+                info = "✅ Бот — администратор канала.\n\n"
+            except ValueError as exc:
+                info = f"⚠️ {escape(str(exc))} Если ссылка изменилась, добавь канал заново.\n\n"
+        self.detail(send, ch, info)
+
+    def review(self, send):
+        ch = self.draft
+        existing = any(item.chat_id == ch.chat_id for item in self.store.listing())
+        note = "Обновить канал и включить проверку?" if existing else "Сделать подписку обязательной?"
+        send(
+            f"<b>{escape(ch.title)}</b>\nID — <code>{ch.chat_id}</code>\n\n"
+            "Открой ссылку и убедись, что она ведёт в нужный канал.\n" + note,
+            [
+                [link_button("🔗 Открыть канал", ch.url)],
+                [button("✅ Сохранить и включить", f"op:save:{self.nonce}", "success")],
+                [button("Отмена", "op:list")],
+            ],
+        )
+
+    def detail(self, send, ch, info=""):
+        status = "🟢 Подписка обязательна" if ch.enabled else "⚪ Проверка отключена"
+        switch = (
+            button("⏸ Отключить", f"op:off:{ch.key}")
+            if ch.enabled
+            else button("▶ Включить", f"op:on:{ch.key}", "success")
+        )
+        send(
+            info + f"<b>{escape(ch.title)}</b>\n{status}\nID — <code>{ch.chat_id}</code>\n\n"
+            "Повторное добавление канала обновит его ссылку.",
+            [
+                [link_button("Открыть канал", ch.url), switch],
+                [button("Проверить права бота", f"op:test:{ch.key}")],
+                [button("Удалить из ОП", f"op:ask:{ch.key}", "danger")],
+                [button("‹ Каналы ОП", "op:list")],
+            ],
+        )
+
+
+# Telegram-бот для каналов с проверкой подписки и личными ссылками.
+
+
+def member(info):
+    status = info.get("status")
+    return status in {"creator", "administrator", "member"} or (
+        status == "restricted" and info.get("is_member") is True
+    )
+
+
+class Bot:
+    def __init__(self, api, db, username, bot_id, admin_id):
+        self.api, self.db = api, db
+        self.username, self.bot_id, self.admin_id = username, bot_id, admin_id
+        self.channels = Channels(db.db)
+        self.eco = Economy(db.db)
+        self.flyer = Flyer(os.getenv("FLYER_API_KEY", "").strip())
+        self.panel = Panel(self)
+        self.menu = Menu(self)
+
+    def subscribed(self, chat_id, uid):
+        return member(self.api("getChatMember", chat_id=chat_id, user_id=uid))
+
+    def notify(self, uid, message, rows=None):
+        try:
+            self.screen(uid, None, message, rows or [])
+        except ApiError as exc:
+            log.warning("Уведомление не доставлено (%s). Данные сохранены.", exc.code)
+
+    def screen(self, uid, mid, text, rows):
+        payload = {
+            "chat_id": uid,
+            "text": text,
+            "parse_mode": "HTML",
+            "link_preview_options": {"is_disabled": True},
+            "reply_markup": {"inline_keyboard": rows},
+        }
+        if mid:
+            try:
+                self.api("editMessageText", message_id=mid, **payload)
+                return
+            except ApiError as exc:
+                if exc.unchanged:
+                    return
+                if exc.code != 400:
+                    raise
+        self.api("sendMessage", **payload)
+
+    def handle(self, update):
+        query = update.get("callback_query")
+        msg = (query or update).get("message") or {}
+        sender = (query or msg).get("from") or {}
+        uid = sender.get("id")
+        chat = msg.get("chat", {})
+        if (
+            not isinstance(uid, int)
+            or uid <= 0
+            or sender.get("is_bot")
+            or chat.get("type") != "private"
+            or chat.get("id") != uid
+        ):
+            return
+        owner = uid == self.admin_id
+        mid, payload = None, ""
+        if query:
+            action = query.get("data") or "home"
+            mid = msg.get("message_id")
+            try:
+                args = {"text": "Проверяю подписки…"} if action == "check" else {}
+                if action.startswith("done:"):
+                    args = {"text": "Проверяю задание…"}
+                self.api("answerCallbackQuery", callback_query_id=query["id"], **args)
+            except ApiError as exc:
+                if exc.code != 400:
+                    raise
+        else:
+            words = (msg.get("text") or "").split(maxsplit=1)
+            raw = words[0] if words else ""
+            if owner and self.panel.step and (msg.get("forward_origin") or not raw.startswith("/")):
+                mode = "op:input" if self.panel.step in ("channel", "invite", "review") else "mgr:input"
+                self.panel.handle(uid, None, mode, msg)
+                return
+            if not words:
+                return
+            command, _, target = raw.partition("@")
+            if target and target.lower() != self.username.lower():
+                return
+            action = {
+                "/invite": "invite",
+                "/profile": "profile",
+                "/help": "help",
+                "/id": "id",
+                "/stats": "stats" if owner else "info",
+                "/admin": "admin",
+                "/cancel": "admin" if owner else "home",
+                "/tasks": "earn",
+                "/withdraw": "withdraw",
+                "/privacy": "privacy",
+                "/top": "info",
+            }.get(command, "home")
+            if command in map(str, OPTIONS) and len(words) == 1:
+                action = "cash:" + command
+            if command not in ("/start", "/cancel") and action == "home":
+                self.screen(uid, None, "Открой меню командой /start.", [[button("🏠 Меню", "home")]])
+                return
+            if command == "/start" and len(words) == 2:
+                payload = words[1]
+
+        if action == "id":
+            self.screen(
+                uid,
+                mid,
+                f"Твой Telegram ID — <code>{uid}</code>",
+                [[{"text": "Скопировать ID", "copy_text": {"text": str(uid)}}]],
+            )
+            return
+        if self.admin_id is None:
+            self.screen(
+                uid, mid, "Бот ещё настраивается. Твой Telegram ID можно узнать по команде /id.", []
+            )
+            return
+        if action in ("admin", "stats") or action.startswith(("op:", "mgr:")):
+            self.panel.handle(uid, mid, action, msg)
+            return
+        if owner:
+            self.panel.reset()
+
+        code = self.db.register(uid, payload)
+        person = self.eco.seen(uid, sender.get("username"))
+        if person["banned"] and not owner:
+            self.screen(uid, mid, "Доступ к PopaGifts ограничен администратором.", [])
+            return
+        if action in ("withdraw", "home"):
+            self.eco.cancel_quote(uid)
+        if action in ("privacy", "hide", "unhide", "flyeron", "flyeroff", "help", "history"):
+            self.menu.handle(uid, mid, action, sender, code)
+            return
+        channels = self.channels.listing(active=True)
+        missing = []
+        failed = False
+        for ch in channels:
+            try:
+                if not member(self.api("getChatMember", chat_id=ch.chat_id, user_id=uid)):
+                    missing.append(ch)
+            except ApiError as exc:
+                log.warning("Проверка канала №%s недоступна (код %s).", ch.key, exc.code)
+                if exc.code in (401, 429):
+                    raise
+                failed = True
+        page = int(action.split(":")[1]) if re.fullmatch(r"(?:join|links):[0-9]{1,8}", action) else 0
+        if failed or missing:
+            text = "⚠️ <b>Подпишись, чтобы продолжить в PopaGifts</b>\n\n"
+            subset, arrows = page_of(missing, page, "join")
+            if missing:
+                text += "\n".join(
+                    ("└ " if i == len(subset) - 1 else "├ ") + html.escape(ch.title[:60])
+                    for i, ch in enumerate(subset)
+                )
+                if action == "check":
+                    text += "\n\nПока не вижу подписку на все каналы."
+                text += "\n\nПотом жми «Проверить» ✅"
+            if failed:
+                text += "\nСейчас не получается проверить все подписки. Попробуй чуть позже."
+            rows = [[dict(link_button(ch.title[:44], ch.url), style="primary")] for ch in subset] + arrows
+            rows += [[button("Проверить", "check", "success")]]
+            if owner:
+                rows.append([button("🛠 Админ-панель", "admin")])
+            self.screen(uid, mid, text, rows)
+            return
+        self.db.verify(uid)
+        self.menu.handle(uid, mid, action, sender, code)
+
+
+def poll(bot):
+    offset = 0
+    delay = 1
+    while True:
+        try:
+            updates = bot.api(
+                "getUpdates",
+                offset=offset,
+                timeout=30,
+                limit=30,
+                allowed_updates=["message", "callback_query"],
+            )
+        except ApiError as exc:
+            if exc.code in (401, 404):
+                raise SystemExit("Telegram отклонил токен. Проверь BOT_TOKEN.") from None
+            if exc.code == 409:
+                log.warning("Конфликт 409. Проверь, нет ли второго процесса или webhook.")
+            else:
+                log.warning("%s. Повторяю запрос.", exc)
+            time.sleep(max(exc.retry_after, delay))
+            delay = min(delay * 2, 60)
+            continue
+        delay = 1
+        for update in updates:
+            for attempt in range(3):
+                try:
+                    bot.handle(update)
+                    break
+                except ApiError as exc:
+                    log.warning("Не удалось обработать событие. %s", exc)
+                    if exc.code == 401:
+                        raise SystemExit("Проверь BOT_TOKEN.") from None
+                    if exc.code == 429:
+                        time.sleep(max(1, exc.retry_after))
+                    elif (not exc.code or exc.code >= 500) and exc.method != "sendMessage":
+                        time.sleep(2**attempt)
+                    else:
+                        break
+            offset = update["update_id"] + 1
+
+
+def main():
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
+    api = Telegram(os.getenv("BOT_TOKEN", "").strip())
+    admin = os.getenv("ADMIN_ID", "").strip()
+    if admin and not re.fullmatch(r"[1-9][0-9]{0,18}", admin):
+        raise ValueError(
+            "Укажи в ADMIN_ID числовой Telegram ID администратора. Его можно посмотреть по команде /id."
+        )
+    mount = os.getenv("RAILWAY_VOLUME_MOUNT_PATH")
+    if not mount and os.getenv("RAILWAY_PROJECT_ID"):
+        raise ValueError("Подключи Volume к сервису бота с путём /data для сохранения статистики.")
+    folder = Path(mount or "data")
+    folder.mkdir(exist_ok=True, parents=True)
+
+    delay = 2
+    while True:
+        try:
+            me = api("getMe")
+            if api("getWebhookInfo").get("url"):
+                raise SystemExit(
+                    "У бота уже настроен webhook. Отключи его на прежнем сервисе или используй нового бота."
+                )
+            break
+        except ApiError as exc:
+            if exc.code in (401, 404):
+                raise SystemExit("Telegram отклонил токен. Проверь BOT_TOKEN.") from None
+            if exc.code in (400, 403):
+                raise SystemExit("Не удалось получить сведения о боте. Проверь BOT_TOKEN.") from None
+            log.warning("%s. Повторяю подключение.", exc)
+            time.sleep(max(delay, exc.retry_after))
+            delay = min(delay * 2, 60)
+
+    db = Referrals(folder / f"referrals-{me['id']}.sqlite3")
+    try:
+        bot = Bot(api, db, me["username"], me["id"], int(admin) if admin else None)
+        if not admin:
+            log.warning("Укажи ADMIN_ID в Railway. Твой Telegram ID покажет команда /id. Панель закрыта.")
+        else:
+            try:
+                bot.channels.import_previous(
+                    api, me["id"], os.getenv("CHANNEL_ID", ""), os.getenv("CHANNEL_URL", "")
+                )
+            except (ApiError, ValueError) as exc:
+                raise SystemExit(
+                    f"Не удалось перенести прежний канал. {exc} "
+                    "Исправь настройки или убери старые CHANNEL_ID и CHANNEL_URL "
+                    "и добавь канал через /admin."
+                ) from None
+        log.info("Бот @%s запущен. Проверь /start в Telegram.", me["username"])
+        poll(bot)
+    finally:
+        db.close()
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from None

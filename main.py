@@ -32,6 +32,15 @@
    Проверь предпросмотр и подтверди отправку всем зарегистрированным участникам.
    В том же разделе доступны ход рассылки и остановка.
 
+Подключение к Telegram
+По умолчанию бот работает напрямую через api.telegram.org. Необязательная переменная
+TELEGRAM_API_BASE задаёт корневой HTTPS-адрес доверенного сервера Bot API, включая
+префикс пути, если он нужен. Не дописывай /bot, токен или название метода.
+Через указанный сервер пойдут BOT_TOKEN, входящие сообщения и все действия бота,
+включая админку и рассылки. Владелец сервера сможет управлять ботом.
+Чтобы вернуться к прямому подключению, удали переменную и перезапусти сервис.
+Если сервер уже получил токен, для отзыва доступа перевыпусти его в BotFather.
+
 Баллы ⭐ ведутся внутри PopaGifts. В /admin → Рефералы меняются награда и число
 заданий. По умолчанию за друга начисляется 12 ⭐ после 5 проверенных заданий.
 При пороге 0 достаточно пройти обязательные подписки. При снижении порога
@@ -86,13 +95,38 @@ class ApiError(Exception):
         super().__init__(f"Telegram API {method}, код {code}")
 
 
+def telegram_endpoint():
+    """Токен добавляется только к проверенному по формату базовому адресу."""
+    base = os.getenv("TELEGRAM_API_BASE", "").strip()
+    if not base:
+        return "api.telegram.org", ""
+    try:
+        url = urlsplit(base)
+        prefix = url.path.removesuffix("/")
+        if (
+            url.scheme == "https"
+            and re.fullmatch(r"[A-Za-z0-9.-]+(?::[0-9]{1,5})?", url.netloc)
+            and url.hostname
+            and url.port != 0
+            and not any(ch.isspace() or ord(ch) < 32 or ch in "?#" for ch in base)
+            and re.fullmatch(r"(?:/[A-Za-z0-9_-]+)*", prefix)
+            and not prefix.lower().endswith("/bot")
+        ):
+            return url.netloc.lower(), prefix
+    except ValueError:
+        pass
+    raise ValueError("Проверь TELEGRAM_API_BASE. Нужен HTTPS-адрес без /bot, токена и параметров.")
+
+
 class Telegram:
     def __init__(self, token):
         if not re.fullmatch(r"[0-9]+:[a-zA-Z0-9_-]+", token):
             raise ValueError("Укажи BOT_TOKEN из @BotFather в Variables. Вставь его без кавычек.")
         self.token = token
-        self.session = HTTPSConnection("api.telegram.org", timeout=12)
-        self.polling = HTTPSConnection("api.telegram.org", timeout=45)
+        host, self.prefix = telegram_endpoint()
+        self.external = host not in ("api.telegram.org", "api.telegram.org:443")
+        self.session = HTTPSConnection(host, timeout=12)
+        self.polling = HTTPSConnection(host, timeout=45)
 
     def __call__(self, method, **params):
         conn = self.polling if method == "getUpdates" else self.session
@@ -100,20 +134,29 @@ class Telegram:
             try:
                 conn.request(
                     "POST",
-                    f"/bot{self.token}/{method}",
+                    f"{self.prefix}/bot{self.token}/{method}",
                     body=json.dumps(params).encode("utf-8"),
                     headers={"Content-Type": "application/json"},
                 )
                 response = conn.getresponse()
                 raw = response.read()
+                status = getattr(response, "status", 200)
+                if 300 <= status < 400:
+                    # Не следуем перенаправлениям с токеном в пути запроса.
+                    raise ApiError(method, status)
                 data = json.loads(raw)
-                if data.get("ok"):
+                if not isinstance(data, dict):
+                    raise ApiError(method, 0)
+                if data.get("ok") is True and "result" in data:
                     return data["result"]
+                code = data.get("error_code", status)
+                params_info = data.get("parameters")
+                retry = params_info.get("retry_after", 0) if isinstance(params_info, dict) else 0
                 raise ApiError(
                     method,
-                    data.get("error_code", response.status),
-                    data.get("parameters", {}).get("retry_after", 0),
-                    unchanged="message is not modified" in data.get("description", ""),
+                    code if type(code) is int and 400 <= code <= 599 else 0,
+                    retry if type(retry) is int and 0 <= retry <= 86400 else 0,
+                    unchanged="message is not modified" in str(data.get("description", "")),
                 )
             except (OSError, HTTPException, ValueError):
                 conn.close()
@@ -2911,6 +2954,8 @@ def main():
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
     token = os.getenv("BOT_TOKEN", "").strip()
     api = Telegram(token)
+    if getattr(api, "external", False):
+        log.warning("Включён сторонний сервер Bot API. Он получает токен и сообщения бота.")
     admins = parse_admins(os.getenv("ADMIN_ID", ""), os.getenv("ADMIN_IDS", ""))
     mount = os.getenv("RAILWAY_VOLUME_MOUNT_PATH")
     if not mount and os.getenv("RAILWAY_PROJECT_ID"):
@@ -2922,12 +2967,27 @@ def main():
     while True:
         try:
             me = api("getMe")
-            if api("getWebhookInfo").get("url"):
+            if (
+                not isinstance(me, dict)
+                or type(me.get("id")) is not int
+                or me["id"] <= 0
+                or not isinstance(me.get("username"), str)
+                or not re.fullmatch(r"[A-Za-z0-9_]+", me["username"])
+            ):
+                raise SystemExit("Некорректный ответ getMe. Проверь адрес Bot API.")
+            webhook = api("getWebhookInfo")
+            if not isinstance(webhook, dict) or "url" not in webhook:
+                raise SystemExit("Некорректный ответ getWebhookInfo. Проверь адрес Bot API.")
+            if webhook.get("url"):
                 raise SystemExit(
                     "У бота уже настроен webhook. Отключи его на прежнем сервисе или используй нового бота."
                 )
             break
         except ApiError as exc:
+            if getattr(api, "external", False) and (300 <= exc.code < 500 and exc.code != 429):
+                raise SystemExit(
+                    f"Ошибка стороннего Bot API ({exc.code}). Проверь TELEGRAM_API_BASE и BOT_TOKEN."
+                ) from None
             if exc.code in (401, 404):
                 raise SystemExit("Telegram отклонил токен. Проверь BOT_TOKEN.") from None
             if exc.code in (400, 403):
